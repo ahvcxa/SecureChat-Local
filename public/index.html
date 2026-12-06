@@ -1,618 +1,252 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="tr">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>SecureChat Local | E2EE</title>
-    <!-- Google Fonts for Modern Typography -->
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-    <style>
-        :root {
-            /* Premium, modern dark mode palette */
-            --bg-base: #0f1115;
-            --bg-surface: #1e2128;
-            --bg-surface-hover: #2a2e38;
-            --text-primary: #f2f4f7;
-            --text-secondary: #a0a6b3;
-            --accent-primary: #6366f1; /* Indigo */
-            --accent-primary-hover: #4f46e5;
-            --accent-success: #10b981;
-            --accent-danger: #ef4444;
-            --border-color: #333845;
-            --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.05);
-            --shadow-md: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06);
-            --shadow-lg: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);
-            --radius-md: 0.5rem;
-            --radius-lg: 1rem;
-            --radius-full: 9999px;
-            --transition-all: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
-        }
-
-        * {
-            box-sizing: border-box;
-            margin: 0;
-            padding: 0;
-        }
-
-        body {
-            font-family: 'Inter', sans-serif;
-            background-color: var(--bg-base);
-            color: var(--text-primary);
-            height: 100vh;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            overflow: hidden;
-        }
-
-        /* App Container */
-        .app-container {
-            width: 100%;
-            max-width: 900px;
-            height: 90vh;
-            background-color: var(--bg-surface);
-            border-radius: var(--radius-lg);
-            box-shadow: var(--shadow-lg);
-            display: flex;
-            flex-direction: column;
-            border: 1px solid var(--border-color);
-            overflow: hidden;
-            position: relative;
-        }
-
-        /* Header */
-        .header {
-            padding: 1.25rem 1.5rem;
-            border-bottom: 1px solid var(--border-color);
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            background-color: rgba(30, 33, 40, 0.95);
-            backdrop-filter: blur(8px);
-            z-index: 10;
-        }
-
-        .header-title {
-            display: flex;
-            align-items: center;
-            gap: 0.75rem;
-        }
-
-        .header-title h1 {
-            font-size: 1.25rem;
-            font-weight: 600;
-            letter-spacing: -0.025em;
-        }
-
-        .status-badge {
-            display: flex;
-            align-items: center;
-            gap: 0.375rem;
-            font-size: 0.75rem;
-            font-weight: 500;
-            color: var(--text-secondary);
-            background-color: var(--bg-base);
-            padding: 0.25rem 0.625rem;
-            border-radius: var(--radius-full);
-            border: 1px solid var(--border-color);
-        }
-        
-        .status-badge.connected .status-dot { background-color: var(--accent-success); box-shadow: 0 0 8px var(--accent-success); }
-        .status-badge.disconnected .status-dot { background-color: var(--accent-danger); }
-        .status-badge.e2ee-ready .status-dot { background-color: var(--accent-primary); box-shadow: 0 0 8px var(--accent-primary); }
-
-        .status-dot {
-            width: 8px;
-            height: 8px;
-            border-radius: 50%;
-            background-color: var(--accent-danger);
-            transition: var(--transition-all);
-        }
-
-        /* Login Overlay */
-        .overlay {
-            position: absolute;
-            inset: 0;
-            background-color: rgba(15, 17, 21, 0.85);
-            backdrop-filter: blur(8px);
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            z-index: 50;
-            opacity: 1;
-            transition: opacity 0.4s ease-out;
-        }
-
-        .overlay.hidden {
-            opacity: 0;
-            pointer-events: none;
-        }
-
-        .login-card {
-            background-color: var(--bg-surface);
-            padding: 2.5rem;
-            border-radius: var(--radius-lg);
-            border: 1px solid var(--border-color);
-            width: 100%;
-            max-width: 400px;
-            text-align: center;
-            box-shadow: var(--shadow-lg);
-            transform: translateY(0);
-            transition: transform 0.4s cubic-bezier(0.175, 0.885, 0.32, 1.275);
-        }
-
-        .overlay.hidden .login-card {
-            transform: translateY(20px);
-        }
-
-        .login-card h2 {
-            font-size: 1.5rem;
-            margin-bottom: 0.5rem;
-            background: linear-gradient(135deg, #fff 0%, #a0a6b3 100%);
-            -webkit-background-clip: text;
-            background-clip: text;
-            -webkit-text-fill-color: transparent;
-        }
-
-        .login-card p {
-            color: var(--text-secondary);
-            font-size: 0.875rem;
-            margin-bottom: 2rem;
-        }
-
-        .input-group {
-            margin-bottom: 1.25rem;
-            text-align: left;
-        }
-
-        .input-group label {
-            display: block;
-            font-size: 0.8rem;
-            font-weight: 500;
-            color: var(--text-secondary);
-            margin-bottom: 0.5rem;
-        }
-
-        .input-field {
-            width: 100%;
-            padding: 0.75rem 1rem;
-            background-color: var(--bg-base);
-            border: 1px solid var(--border-color);
-            border-radius: var(--radius-md);
-            color: var(--text-primary);
-            font-family: inherit;
-            font-size: 0.95rem;
-            transition: var(--transition-all);
-        }
-
-        .input-field:focus {
-            outline: none;
-            border-color: var(--accent-primary);
-            box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.2);
-        }
-
-        .btn {
-            width: 100%;
-            padding: 0.75rem 1.5rem;
-            background-color: var(--accent-primary);
-            color: white;
-            border: none;
-            border-radius: var(--radius-md);
-            font-family: inherit;
-            font-weight: 600;
-            font-size: 0.95rem;
-            cursor: pointer;
-            transition: var(--transition-all);
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            gap: 0.5rem;
-        }
-
-        .btn:hover {
-            background-color: var(--accent-primary-hover);
-            transform: translateY(-1px);
-        }
-
-        .btn:active {
-            transform: translateY(0);
-        }
-
-        /* Chat Area */
-        .chat-container {
-            flex: 1;
-            padding: 1.5rem;
-            overflow-y: auto;
-            display: flex;
-            flex-direction: column;
-            gap: 1rem;
-            scroll-behavior: smooth;
-        }
-
-        /* Custom Scrollbar */
-        .chat-container::-webkit-scrollbar { width: 6px; }
-        .chat-container::-webkit-scrollbar-track { background: transparent; }
-        .chat-container::-webkit-scrollbar-thumb { background-color: var(--border-color); border-radius: var(--radius-full); }
-
-        .message-wrapper {
-            display: flex;
-            flex-direction: column;
-            max-width: 75%;
-            animation: fadeIn 0.3s ease-out forwards;
-        }
-
-        .message-wrapper.sent {
-            align-self: flex-end;
-            align-items: flex-end;
-        }
-
-        .message-wrapper.received {
-            align-self: flex-start;
-            align-items: flex-start;
-        }
-
-        .message-bubble {
-            padding: 0.75rem 1.25rem;
-            border-radius: var(--radius-lg);
-            font-size: 0.95rem;
-            line-height: 1.5;
-            position: relative;
-            word-wrap: break-word;
-        }
-
-        .sent .message-bubble {
-            background-color: var(--accent-primary);
-            color: white;
-            border-bottom-right-radius: 0.25rem;
-            box-shadow: 0 4px 10px rgba(99, 102, 241, 0.2);
-        }
-
-        .received .message-bubble {
-            background-color: var(--bg-base);
-            color: var(--text-primary);
-            border: 1px solid var(--border-color);
-            border-bottom-left-radius: 0.25rem;
-            box-shadow: var(--shadow-sm);
-        }
-
-        .message-meta {
-            font-size: 0.7rem;
-            color: var(--text-secondary);
-            margin-top: 0.375rem;
-            display: flex;
-            gap: 0.5rem;
-            align-items: center;
-        }
-
-        .encryption-lock {
-            width: 10px;
-            height: 10px;
-            opacity: 0.7;
-        }
-
-        .encryption-lock svg {
-            width: 100%;
-            height: 100%;
-            fill: currentColor;
-        }
-
-        /* System Messages */
-        .system-message {
-            align-self: center;
-            background-color: transparent;
-            color: var(--text-secondary);
-            font-size: 0.8rem;
-            padding: 0.25rem 0.5rem;
-            border-radius: var(--radius-md);
-            text-align: center;
-            max-width: 90%;
-            border: 1px solid var(--border-color);
-            margin: 0.5rem 0;
-            animation: fadeIn 0.3s ease-out forwards;
-        }
-
-        /* Input Area */
-        .input-area {
-            padding: 1.25rem 1.5rem;
-            background-color: var(--bg-surface);
-            border-top: 1px solid var(--border-color);
-            display: flex;
-            gap: 0.75rem;
-            align-items: flex-end;
-        }
-
-        .chat-input {
-            flex: 1;
-            background-color: var(--bg-base);
-            border: 1px solid var(--border-color);
-            color: var(--text-primary);
-            padding: 0.875rem 1.25rem;
-            border-radius: 1.5rem;
-            font-family: inherit;
-            font-size: 0.95rem;
-            resize: none;
-            max-height: 120px;
-            overflow-y: auto;
-            transition: var(--transition-all);
-        }
-
-        .chat-input:focus {
-            outline: none;
-            border-color: var(--accent-primary);
-        }
-
-        .send-btn {
-            width: 3rem;
-            height: 3rem;
-            border-radius: 50%;
-            background-color: var(--accent-primary);
-            color: white;
-            border: none;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            cursor: pointer;
-            transition: var(--transition-all);
-            flex-shrink: 0;
-        }
-
-        .send-btn:hover {
-            background-color: var(--accent-primary-hover);
-            transform: scale(1.05);
-        }
-
-        .send-btn:active {
-            transform: scale(0.95);
-        }
-
-        .send-btn:disabled {
-            background-color: var(--border-color);
-            cursor: not-allowed;
-            transform: none;
-            color: var(--text-secondary);
-        }
-
-        /* Animations */
-        @keyframes fadeIn {
-            from { opacity: 0; transform: translateY(10px); }
-            to { opacity: 1; transform: translateY(0); }
-        }
-
-        /* Error Toast */
-        .toast {
-            position: absolute;
-            top: 5rem;
-            left: 50%;
-            transform: translateX(-50%) translateY(-20px);
-            background-color: var(--accent-danger);
-            color: white;
-            padding: 0.75rem 1.5rem;
-            border-radius: var(--radius-md);
-            font-size: 0.875rem;
-            font-weight: 500;
-            box-shadow: var(--shadow-md);
-            opacity: 0;
-            pointer-events: none;
-            transition: all 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275);
-            z-index: 100;
-        }
-
-        .toast.show {
-            opacity: 1;
-            transform: translateX(-50%) translateY(0);
-        }
-
-        /* Delete All Modal */
-        .delete-modal {
-            position: absolute;
-            inset: 0;
-            background-color: rgba(15, 17, 21, 0.85);
-            backdrop-filter: blur(8px);
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            z-index: 60;
-            opacity: 1;
-            transition: opacity 0.3s ease-out;
-        }
-
-        .delete-modal.hidden {
-            opacity: 0;
-            pointer-events: none;
-        }
-
-        .delete-modal-card {
-            background-color: var(--bg-surface);
-            padding: 2rem;
-            border-radius: var(--radius-lg);
-            border: 1px solid var(--border-color);
-            width: 100%;
-            max-width: 380px;
-            text-align: center;
-            box-shadow: var(--shadow-lg);
-            animation: fadeIn 0.3s ease-out;
-        }
-
-        .delete-modal-card .modal-icon {
-            font-size: 2.5rem;
-            margin-bottom: 0.75rem;
-        }
-
-        .delete-modal-card h3 {
-            font-size: 1.15rem;
-            font-weight: 600;
-            margin-bottom: 0.5rem;
-        }
-
-        .delete-modal-card p {
-            color: var(--text-secondary);
-            font-size: 0.875rem;
-            margin-bottom: 1.5rem;
-            line-height: 1.5;
-        }
-
-        .modal-actions {
-            display: flex;
-            gap: 0.75rem;
-        }
-
-        .modal-actions button {
-            flex: 1;
-            padding: 0.65rem 1rem;
-            border-radius: var(--radius-md);
-            font-family: inherit;
-            font-weight: 600;
-            font-size: 0.9rem;
-            cursor: pointer;
-            transition: var(--transition-all);
-            border: none;
-        }
-
-        .modal-actions .btn-accept {
-            background-color: var(--accent-danger);
-            color: white;
-        }
-
-        .modal-actions .btn-accept:hover {
-            background-color: #dc2626;
-            transform: translateY(-1px);
-        }
-
-        .modal-actions .btn-reject {
-            background-color: var(--bg-base);
-            color: var(--text-primary);
-            border: 1px solid var(--border-color);
-        }
-
-        .modal-actions .btn-reject:hover {
-            background-color: var(--bg-surface-hover);
-            transform: translateY(-1px);
-        }
-        /* ── Task #1: Mute Toggle & Header Controls ── */
-        .header-controls { display: flex; gap: 0.5rem; align-items: center; }
-        .icon-btn {
-            background: none;
-            border: 1px solid var(--border-color);
-            border-radius: var(--radius-full);
-            color: var(--text-secondary);
-            width: 2rem; height: 2rem;
-            display: flex; align-items: center; justify-content: center;
-            cursor: pointer; font-size: 0.85rem;
-            transition: var(--transition-all);
-            flex-shrink: 0; padding: 0; line-height: 1;
-        }
-        .icon-btn:hover { background: var(--bg-surface-hover); color: var(--text-primary); border-color: var(--accent-primary); }
-        .icon-btn.muted { color: var(--accent-danger); border-color: var(--accent-danger); }
-
-        /* ── Task #2: Smart Timestamp Hover Tooltip ── */
-        .message-time-wrapper { position: relative; display: inline-flex; align-items: center; }
-        .full-datetime {
-            position: absolute;
-            bottom: calc(100% + 4px);
-            left: 50%; transform: translateX(-50%);
-            background: var(--bg-base); border: 1px solid var(--border-color);
-            border-radius: var(--radius-md); padding: 0.25rem 0.6rem;
-            font-size: 0.68rem; white-space: nowrap; color: var(--text-primary);
-            pointer-events: none; visibility: hidden; opacity: 0;
-            transition: opacity 0.18s ease; z-index: 20;
-            box-shadow: var(--shadow-sm);
-        }
-        /* Use visibility (not display) to avoid layout shift */
-        .message-meta:hover .full-datetime { visibility: visible; opacity: 1; }
-
-        /* ── Task #3: Emoji Picker ── */
-        .emoji-button {
-            background: none;
-            border: 1px solid var(--border-color);
-            border-radius: var(--radius-full);
-            color: var(--text-secondary);
-            width: 2.5rem; height: 2.5rem;
-            display: flex; align-items: center; justify-content: center;
-            cursor: pointer; font-size: 1.1rem;
-            transition: var(--transition-all); flex-shrink: 0;
-        }
-        .emoji-button:hover { background: var(--bg-surface-hover); border-color: var(--accent-primary); }
-    </style>
+    <title>SecureChat Local</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%231f4e5f' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/%3E%3Cpath d='M9 12l2 2 4-4'/%3E%3C/svg%3E">
+    <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
+    <div class="app-shell">
+        <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-    <div class="app-container">
-        <!-- Error Toast -->
-        <div id="errorToast" class="toast">Error message here</div>
-
-        <!-- Delete All Confirmation Modal -->
-        <div id="deleteAllModal" class="delete-modal hidden">
-            <div class="delete-modal-card">
-                <div class="modal-icon">⚠️</div>
-                <h3>Delete All Messages</h3>
-                <p id="deleteAllMsg">The other user wants to delete the entire chat history.</p>
+        <!-- Mutual Delete-All Confirmation Modal -->
+        <div id="deleteAllModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="deleteAllTitle">
+            <div class="modal-card">
+                <h3 id="deleteAllTitle">Tüm sohbet geçmişi silinsin mi?</h3>
+                <p id="deleteAllMsg">Karşı taraf tüm mesajları her iki taraftan kalıcı olarak silmek istiyor.</p>
                 <div class="modal-actions">
-                    <button id="deleteAllReject" class="btn-reject">Reject</button>
-                    <button id="deleteAllAccept" class="btn-accept">Accept</button>
+                    <button type="button" id="deleteAllReject" class="btn-secondary">Reddet</button>
+                    <button type="button" id="deleteAllAccept" class="btn-danger">Onayla ve Sil</button>
                 </div>
             </div>
         </div>
 
-        <!-- Room Join Overlay -->
-        <div id="loginOverlay" class="overlay">
-            <div class="login-card">
-                <h2>SecureChat</h2>
-                <p id="loginSubtitle">Join the E2EE-secured private chat.</p>
-                <form id="loginForm">
-                    <div class="input-group">
-                        <label for="nicknameInput">Nickname</label>
-                        <input type="text" id="nicknameInput" class="input-field" placeholder="Enter your nickname..." required maxlength="20" autocomplete="off">
-                    </div>
-                    <div class="input-group" id="roomSecretGroup">
-                        <label for="roomSecretInput">Secret</label>
-                        <input type="password" id="roomSecretInput" class="input-field" placeholder="Enter room password..." required>
-                    </div>
-                    <button type="submit" class="btn" id="joinBtn">
-                        Join Room
-                    </button>
-                </form>
+        <!-- Localhost Server Shutdown Modal -->
+        <div id="shutdownModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="shutdownTitle">
+            <div class="modal-card">
+                <h3 id="shutdownTitle">Yerel sunucu kapatılsın mı?</h3>
+                <p>Bellekteki tüm şifreli mesajlar temizlenir ve arka planda çalışan hiçbir süreç kalmadan uygulama sonlandırılır.</p>
+                <div class="modal-actions">
+                    <button type="button" id="shutdownCancel" class="btn-secondary">Vazgeç</button>
+                    <button type="button" id="shutdownConfirm" class="btn-danger">Sunucuyu Kapat</button>
+                </div>
             </div>
         </div>
+
+        <!-- Entry / Room Login Overlay -->
+        <section id="loginOverlay" class="entry-overlay" aria-label="Oda girişi">
+            <div class="entry-card">
+                <div class="entry-head">
+                    <span class="entry-brand">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                            <path d="M9 12l2 2 4-4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                        </svg>
+                        SecureChat Local
+                    </span>
+                    <button type="button" id="entryThemeBtn" class="btn-icon" title="Açık / koyu tema değiştir" aria-label="Tema değiştir">
+                        <svg class="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                        </svg>
+                        <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                            <circle cx="12" cy="12" r="4" stroke="currentColor" stroke-width="2"/>
+                            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+                        </svg>
+                    </button>
+                </div>
+
+                <h2 id="loginHeading">Yeni Şifreli Oda Kur</h2>
+                <p id="loginSubtitle" class="entry-subtitle">İki kişilik uçtan uca şifreli sohbet. Parola yalnızca tarayıcıda anahtar türetmek için kullanılır.</p>
+
+                <div id="cryptoWarning" class="context-warning hidden" role="alert">
+                    Bu adres güvenli bağlam (localhost veya HTTPS) olmadığı için tarayıcı Web Crypto API'yi engelledi. Uygulamayı <strong>http://localhost</strong> veya HTTPS üzerinden açın.
+                </div>
+
+                <form id="loginForm" novalidate>
+                    <div class="field-group">
+                        <div class="field-label-row">
+                            <label for="nicknameInput" class="field-label">Görünen Ad</label>
+                        </div>
+                        <input
+                            type="text"
+                            id="nicknameInput"
+                            class="text-input"
+                            placeholder="Örn. Deniz"
+                            maxlength="20"
+                            autocomplete="off"
+                            required
+                        >
+                    </div>
+
+                    <div class="field-group" id="roomSecretGroup">
+                        <div class="field-label-row">
+                            <label for="roomSecretInput" class="field-label">Oda Parolası</label>
+                            <button type="button" id="generateSecretBtn" class="link-btn">Rastgele üret</button>
+                        </div>
+                        <div class="input-wrap">
+                            <input
+                                type="password"
+                                id="roomSecretInput"
+                                class="text-input has-action"
+                                placeholder="Ortak gizli parola..."
+                                autocomplete="new-password"
+                                required
+                            >
+                            <button type="button" id="toggleSecretBtn" class="input-action-btn" title="Parolayı göster / gizle" aria-label="Parolayı göster veya gizle">
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                                    <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                                    <circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="2"/>
+                                </svg>
+                            </button>
+                        </div>
+                    </div>
+
+                    <button type="submit" id="joinBtn" class="btn-primary">Odayı Başlat</button>
+                </form>
+
+                <p class="entry-footer-note">
+                    Sıfır disk kaydı: Mesajlar yalnızca RAM içinde şifreli tutulur; oda boşaldığında veya tüm pencereler kapandığında otomatik silinir.
+                </p>
+            </div>
+        </section>
 
         <!-- Header -->
-        <header class="header">
-            <div class="header-title">
-                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-                    <path d="M12 22C12 22 20 18 20 12V5L12 2L4 5V12C4 18 12 22 12 22Z" stroke="var(--accent-primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-                    <path d="M9 12L11 14L15 10" stroke="var(--accent-primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-                </svg>
-                <h1>SecureChat</h1>
-            </div>
-            <div class="header-controls">
-                <button id="muteBtn" class="icon-btn" title="Sound alerts on — click to mute" aria-label="Toggle sound alerts">🔔</button>
-                <button id="copyInviteBtn" class="status-badge" style="cursor:pointer; display:none; background:var(--accent-primary); color:white; border:none;" title="Click to copy auto-join invite link">
-                    Copy Link
-                </button>
-                <div id="statusBadge" class="status-badge disconnected">
-                    <span class="status-dot"></span>
-                    <span id="statusText">Disconnected</span>
+        <header class="app-header">
+            <div class="brand-group">
+                <span class="brand-mark" aria-hidden="true">
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none">
+                        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                        <path d="M9 12l2 2 4-4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                </span>
+                <div class="brand-meta">
+                    <h1 class="brand-title">SecureChat</h1>
+                    <span id="statusBadge" class="status-pill is-offline">
+                        <span class="status-dot" aria-hidden="true"></span>
+                        <span id="statusText">Bağlı değil</span>
+                    </span>
+                    <span id="fingerprintChip" class="fingerprint-chip hidden" title="Anahtar doğrulama kodu — karşı tarafla aynıysa E2EE anahtarı eşleşmiştir">
+                        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                            <rect x="4" y="11" width="16" height="10" rx="2" stroke="currentColor" stroke-width="2"/>
+                            <path d="M8 11V7a4 4 0 0 1 8 0v4" stroke="currentColor" stroke-width="2"/>
+                        </svg>
+                        <span id="fingerprintText"></span>
+                    </span>
                 </div>
+            </div>
+
+            <div class="header-actions">
+                <button type="button" id="copyInviteBtn" class="btn-pill hidden" title="Tek kullanımlık sıfır-bilgi davet bağlantısı kopyala">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                        <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                        <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                    <span class="btn-pill-label">Davet Kopyala</span>
+                </button>
+
+                <button type="button" id="muteBtn" class="btn-icon" title="Bildirim sesleri açık — susturmak için tıklayın" aria-label="Bildirim seslerini aç veya kapat">
+                    <svg id="muteIconOn" width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                        <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                        <path d="M13.73 21a2 2 0 0 1-3.46 0" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                    <svg id="muteIconOff" class="hidden" width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                        <path d="M13.73 21a2 2 0 0 1-3.46 0" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                        <path d="M18.63 13A17.89 17.89 0 0 1 18 8M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14M18 8a6 6 0 0 0-9.33-5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                        <line x1="1" y1="1" x2="23" y2="23" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+                    </svg>
+                </button>
+
+                <button type="button" id="themeBtn" class="btn-icon" title="Açık / koyu tema değiştir" aria-label="Tema değiştir">
+                    <svg class="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                        <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                    <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                        <circle cx="12" cy="12" r="4" stroke="currentColor" stroke-width="2"/>
+                        <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+                    </svg>
+                </button>
+
+                <button type="button" id="shutdownBtn" class="btn-icon btn-icon--danger hidden" title="Yerel sunucuyu ve uygulamayı tamamen kapat" aria-label="Sunucuyu kapat">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                        <path d="M18.36 6.64a9 9 0 1 1-12.73 0" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                        <line x1="12" y1="2" x2="12" y2="12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+                    </svg>
+                </button>
             </div>
         </header>
 
-        <!-- Chat Area -->
-        <main id="chatContainer" class="chat-container">
-            <div class="system-message">Waiting for E2EE connection...</div>
-        </main>
+        <!-- Chat Message Stream -->
+        <main id="chatContainer" class="chat-stream" aria-live="polite" aria-label="Mesaj akışı"></main>
 
-        <!-- Input Area -->
-        <div class="input-area">
-            <textarea id="messageInput" class="chat-input" placeholder="Send a secure message..." rows="1" disabled></textarea>
-            <button id="sendMessageBtn" class="send-btn" disabled>
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <div id="typingBar" class="typing-bar" aria-live="polite"></div>
+
+        <!-- Composer Footer -->
+        <footer class="composer">
+            <!-- Quick Actions Popover -->
+            <div id="actionsMenu" class="popover actions-menu hidden" role="menu" aria-label="Sohbet işlemleri">
+                <button type="button" class="menu-item" data-action="/deletelast" role="menuitem">
+                    <span>Son mesajımı sil</span>
+                    <span class="menu-kbd">/deletelast</span>
+                </button>
+                <button type="button" class="menu-item" data-action="/delete" role="menuitem">
+                    <span>Tüm mesajlarımı sil</span>
+                    <span class="menu-kbd">/delete</span>
+                </button>
+                <button type="button" class="menu-item is-danger" data-action="/deleteall" role="menuitem">
+                    <span>Tüm sohbeti temizle</span>
+                    <span class="menu-kbd">/deleteall</span>
+                </button>
+                <div class="menu-divider" role="separator"></div>
+                <button type="button" class="menu-item is-danger" data-action="/quit" role="menuitem">
+                    <span>Odadan ayrıl</span>
+                    <span class="menu-kbd">/quit</span>
+                </button>
+            </div>
+
+            <!-- Emoji Picker Popover -->
+            <div id="emojiPopover" class="popover emoji-popover hidden" role="dialog" aria-label="Emoji seçici">
+                <div id="emojiGrid" class="emoji-grid"></div>
+                <div class="emoji-hint">:smile: :fire: :rocket: :lock:</div>
+            </div>
+
+            <button type="button" id="actionsBtn" class="btn-icon" title="Sohbet işlemleri ve komutlar" aria-label="Sohbet işlemleri" aria-haspopup="menu" aria-expanded="false" disabled>
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <circle cx="5" cy="12" r="1.5" fill="currentColor"/>
+                    <circle cx="12" cy="12" r="1.5" fill="currentColor"/>
+                    <circle cx="19" cy="12" r="1.5" fill="currentColor"/>
+                </svg>
+            </button>
+
+            <button type="button" id="emojiBtn" class="btn-icon" title="Emoji ekle" aria-label="Emoji seçiciyi aç" aria-expanded="false" disabled>
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="2"/>
+                    <path d="M8 14s1.5 2 4 2 4-2 4-2" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+                    <line x1="9" y1="9" x2="9.01" y2="9" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
+                    <line x1="15" y1="9" x2="15.01" y2="9" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
+                </svg>
+            </button>
+
+            <textarea
+                id="messageInput"
+                class="composer-input"
+                placeholder="Şifreli mesaj yazın..."
+                rows="1"
+                maxlength="16000"
+                disabled
+            ></textarea>
+
+            <button type="button" id="sendMessageBtn" class="btn-send" disabled aria-label="Mesaj gönder">
+                <span class="btn-send-label">Gönder</span>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
                     <path d="M22 2L11 13" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
                     <path d="M22 2L15 22L11 13L2 9L22 2Z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
                 </svg>
             </button>
-        </div>
+        </footer>
     </div>
 
-    <!-- Scripts -->
     <script src="/socket.io/socket.io.js"></script>
     <script src="/crypto.js"></script>
     <script src="/chat.js"></script>

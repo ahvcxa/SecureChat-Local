@@ -1,24 +1,41 @@
 /**
  * cleanup.js
- * Scheduled Cleanup Job for SecureChat Local
+ * Lightweight, non-blocking scheduled cleanup job for SecureChat Local.
+ * Uses timer.unref() so background maintenance never prevents clean exit.
  */
 
-const cron = require('node-cron');
-const { deleteOldMessages } = require('./db.js');
+'use strict';
 
-function startCleanupJob() {
-    // Safety net: Clean up messages older than 24 hours every hour
-    // (Primary cleanup mechanism runs when the room empties)
-    cron.schedule('0 * * * *', () => {
-        console.log("Running hourly safety cleanup...");
+const DEFAULT_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
+
+function startCleanupJob(storeInstance, intervalMs = DEFAULT_CLEANUP_INTERVAL_MS, options = {}) {
+    if (!storeInstance || typeof storeInstance.deleteOldMessages !== 'function') {
+        throw new TypeError('storeInstance with deleteOldMessages() is required.');
+    }
+
+    const quiet = Boolean(options.quiet);
+    const timer = setInterval(() => {
         try {
-            deleteOldMessages();
+            const result = storeInstance.deleteOldMessages();
+            if (!quiet && result && result.changes > 0) {
+                console.log(`[cleanup] Removed ${result.changes} expired message(s).`);
+            }
         } catch (err) {
-            console.error("Failed to execute cleanup job:", err);
+            if (!quiet) {
+                console.error('[cleanup] Failed to execute cleanup job:', err);
+            }
         }
-    });
-    
-    console.log("Cleanup cron job started (hourly safety net).");
+    }, intervalMs);
+
+    if (typeof timer.unref === 'function') {
+        timer.unref();
+    }
+
+    return {
+        stop() {
+            clearInterval(timer);
+        },
+    };
 }
 
 module.exports = { startCleanupJob };

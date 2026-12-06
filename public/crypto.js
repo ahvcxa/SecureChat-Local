@@ -1,200 +1,347 @@
 /**
- * crypto.js
- * End-to-End Encryption (E2EE) using Web Crypto API
- * 
- * Security Architecture (v2 — PBKDF2-based):
- * 1. A high-security AES-GCM key is derived from the room secret using PBKDF2.
- * 2. Anyone who knows the same secret shares the same key → message history is always readable.
- * 3. Decryption occurs exclusively in the browser — the server never sees plaintext.
- * 4. This approach works seamlessly across page refreshes, incognito tabs, and different devices.
+ * public/crypto.js
+ * Zero-Knowledge End-to-End Encryption (E2EE) using Web Crypto API.
+ *
+ * Protocol (v4):
+ * 1. Client fetches per-room random `roomSalt` from server.
+ * 2. PBKDF2-SHA-256 (210,000 iterations) stretches (roomPassword, roomSalt) into
+ *    a 256-bit master secret.
+ * 3. HKDF-SHA-256 derives three domain-separated outputs from master secret:
+ *    - `authVerifier` (base64url): sent to server for constant-time room auth.
+ *      The server hashes it again and never sees the plaintext password.
+ *    - `encryptionKey` (non-extractable AES-256-GCM key): stays strictly in
+ *      browser memory; both users with the same password derive identical keys.
+ *    - `fingerprint` (4-byte SAS code `XXXX · YYYY`): derived directly from the
+ *      master secret so the server/MITM cannot forge or compute it.
+ * 4. Every AES-GCM ciphertext binds `roomSalt` as Additional Authenticated Data (AAD),
+ *    preventing cross-session ciphertext replay.
  */
 
+'use strict';
+
 const CryptoService = (() => {
-    // AES-GCM encryption key derived via PBKDF2
+    const PBKDF2_ITERATIONS = 210_000;
+    const SALT_PREFIX = 'SecureChatLocal_v4:';
+    const AUTH_INFO = 'securechat-auth-verifier-v4';
+    const E2EE_INFO = 'securechat-e2ee-aesgcm-v4';
+    const SAS_INFO = 'securechat-sas-fingerprint-v4';
+    const AAD_PREFIX = 'SecureChatLocal:v4:';
+    const CHUNK_SIZE = 0x2000;
+    const PASS_ALPHABET = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789';
+
     let derivedKey = null;
-    let currentRoomId = null;
-    
-    // Create dynamic salt based on room ID (Issue #3)
-    // This ensures each room has unique key derivation while remaining deterministic
-    function createSalt(roomId) {
-        // Use SHA-256 to create deterministic but unique salt per room
-        // Format: sha256(roomId + fixed_prefix) → first 16 chars as salt base
-        const prefix = 'SecureChatLocal_v3_';
-        const combined = prefix + roomId;
-        
-        // Simple deterministic approach: use the combined string as salt
-        // This ensures:
-        // 1. Same roomId → Same salt (deterministic for cross-device usage)
-        // 2. Different roomIds → Different salts (rainbow table resistance)
-        return combined;
+    let currentFingerprint = null;
+    let currentAadBytes = null;
+
+    function getCrypto() {
+        return globalThis.crypto || null;
+    }
+
+    function isAvailable() {
+        const c = getCrypto();
+        return Boolean(c && c.subtle && typeof c.getRandomValues === 'function');
+    }
+
+    function uint8ToBase64(bytes) {
+        let binary = '';
+        for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
+            const slice = bytes.subarray(i, i + CHUNK_SIZE);
+            binary += String.fromCharCode(...slice);
+        }
+        if (typeof btoa === 'function') {
+            return btoa(binary);
+        }
+        return Buffer.from(bytes).toString('base64');
+    }
+
+    function base64ToUint8(base64) {
+        if (typeof base64 !== 'string' || base64.length === 0) {
+            throw new Error('Invalid base64 input.');
+        }
+        if (typeof atob === 'function') {
+            const binary = atob(base64);
+            const bytes = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i++) {
+                bytes[i] = binary.charCodeAt(i);
+            }
+            return bytes;
+        }
+        return new Uint8Array(Buffer.from(base64, 'base64'));
+    }
+
+    function uint8ToBase64Url(bytes) {
+        return uint8ToBase64(bytes)
+            .replace(/\+/g, '-')
+            .replace(/\//g, '_')
+            .replace(/=+$/g, '');
+    }
+
+    function base64UrlToUint8(str) {
+        const padded = str.replace(/-/g, '+').replace(/_/g, '/');
+        const padLen = (4 - (padded.length % 4)) % 4;
+        return base64ToUint8(padded + '='.repeat(padLen));
+    }
+
+    function utf8ToBase64Url(text) {
+        const encoder = new TextEncoder();
+        return uint8ToBase64Url(encoder.encode(String(text)));
+    }
+
+    function base64UrlToUtf8(encoded) {
+        const decoder = new TextDecoder();
+        return decoder.decode(base64UrlToUint8(encoded));
+    }
+
+    function encodeAad(roomSalt) {
+        if (!roomSalt) return null;
+        return new TextEncoder().encode(`${AAD_PREFIX}${roomSalt}`);
     }
 
     /**
-     * Step 1: Derive AES-GCM key from room secret (PBKDF2)
-     * Takes the user's room secret and applies PBKDF2 with 100,000 iterations
-     * of SHA-256 to produce a strong 256-bit encryption key.
-     * 
-     * roomId parameter is optional but recommended for multi-room scenarios
+     * Generates a uniform unbiased passphrase using rejection sampling.
      */
-    async function deriveKeyFromPassword(password, roomId = 'default') {
-        try {
-            currentRoomId = roomId;
-            const encoder = new TextEncoder();
-            
-            // Convert the password to raw key material
-            const keyMaterial = await window.crypto.subtle.importKey(
-                "raw",
-                encoder.encode(password),
-                "PBKDF2",
+    function generatePassphrase(charLength = 12) {
+        const c = getCrypto();
+        if (!c || typeof c.getRandomValues !== 'function') {
+            throw new Error('Secure random generator unavailable.');
+        }
+        const targetLen = Number.isInteger(charLength) && charLength >= 4 ? charLength : 12;
+        const limit = Math.floor(256 / PASS_ALPHABET.length) * PASS_ALPHABET.length;
+        const chars = [];
+        const batch = new Uint8Array(Math.max(32, targetLen * 2));
+
+        while (chars.length < targetLen) {
+            c.getRandomValues(batch);
+            for (let i = 0; i < batch.length && chars.length < targetLen; i++) {
+                if (batch[i] < limit) {
+                    chars.push(PASS_ALPHABET[batch[i] % PASS_ALPHABET.length]);
+                }
+            }
+        }
+
+        const groups = [];
+        for (let i = 0; i < chars.length; i += 4) {
+            groups.push(chars.slice(i, i + 4).join(''));
+        }
+        return groups.join('-');
+    }
+
+    async function deriveSessionMaterial(password, roomSalt, options = {}) {
+        if (!isAvailable()) {
+            const err = new Error(
+                'Web Crypto API is unavailable in this browser context. Open SecureChat via localhost or HTTPS.'
+            );
+            err.code = 'CRYPTO_UNAVAILABLE';
+            throw err;
+        }
+        if (typeof password !== 'string' || password.length === 0) {
+            throw new Error('Room password cannot be empty.');
+        }
+        if (typeof roomSalt !== 'string' || roomSalt.length === 0) {
+            throw new Error('Room salt is required for key derivation.');
+        }
+
+        const subtle = getCrypto().subtle;
+        const encoder = new TextEncoder();
+        const iterations = Number.isInteger(options.iterations) && options.iterations >= 1000
+            ? options.iterations
+            : PBKDF2_ITERATIONS;
+
+        const passwordKey = await subtle.importKey(
+            'raw',
+            encoder.encode(password),
+            'PBKDF2',
+            false,
+            ['deriveBits']
+        );
+
+        const masterBits = await subtle.deriveBits(
+            {
+                name: 'PBKDF2',
+                salt: encoder.encode(`${SALT_PREFIX}${roomSalt}`),
+                iterations,
+                hash: 'SHA-256',
+            },
+            passwordKey,
+            256
+        );
+
+        const hkdfBaseKey = await subtle.importKey(
+            'raw',
+            masterBits,
+            'HKDF',
+            false,
+            ['deriveBits', 'deriveKey']
+        );
+
+        const [authBits, sasBits, aesKey] = await Promise.all([
+            subtle.deriveBits(
+                {
+                    name: 'HKDF',
+                    hash: 'SHA-256',
+                    salt: new Uint8Array(0),
+                    info: encoder.encode(AUTH_INFO),
+                },
+                hkdfBaseKey,
+                256
+            ),
+            subtle.deriveBits(
+                {
+                    name: 'HKDF',
+                    hash: 'SHA-256',
+                    salt: new Uint8Array(0),
+                    info: encoder.encode(SAS_INFO),
+                },
+                hkdfBaseKey,
+                32
+            ),
+            subtle.deriveKey(
+                {
+                    name: 'HKDF',
+                    hash: 'SHA-256',
+                    salt: new Uint8Array(0),
+                    info: encoder.encode(E2EE_INFO),
+                },
+                hkdfBaseKey,
+                {
+                    name: 'AES-GCM',
+                    length: 256,
+                },
                 false,
-                ["deriveKey"]
-            );
+                ['encrypt', 'decrypt']
+            ),
+        ]);
 
-            // Dynamic salt based on room ID (Issue #3: Improved from fixed salt)
-            const salt = encoder.encode(createSalt(roomId));
+        const authVerifier = uint8ToBase64Url(new Uint8Array(authBits));
+        const sasHex = Array.from(new Uint8Array(sasBits), (b) => b.toString(16).padStart(2, '0'))
+            .join('')
+            .toUpperCase();
+        const fingerprint = `${sasHex.slice(0, 4)} · ${sasHex.slice(4, 8)}`;
 
-            // Derive AES-GCM key using PBKDF2
-            derivedKey = await window.crypto.subtle.deriveKey(
-                {
-                    name: "PBKDF2",
-                    salt: salt,
-                    iterations: 100000,  // High iteration count against brute-force attacks
-                    hash: "SHA-256"
-                },
-                keyMaterial,
-                {
-                    name: "AES-GCM",
-                    length: 256          // 256-bit security
-                },
-                false,                   // No need to export the key
-                ["encrypt", "decrypt"]
-            );
-
-            console.log(`AES-GCM key successfully derived from room secret (Room: ${roomId}). E2EE active.`);
-            return derivedKey;
-        } catch (error) {
-            console.error("Key derivation error:", error);
-            throw new Error("Failed to create encryption key.");
-        }
+        return {
+            authVerifier,
+            fingerprint,
+            roomSalt,
+            aesKey,
+        };
     }
 
-    /**
-     * Step 2: Message Encryption (AES-GCM)
-     * Takes plaintext and encrypts it using AES-GCM with a random IV (Initialization Vector).
-     * Returns the IV and ciphertext in base64 format.
-     */
-    async function encryptMessage(plainTextData) {
-        if (!derivedKey) {
-            throw new Error("Encryption key is not ready.");
+    function activateSession(material) {
+        if (!material || !material.aesKey || !material.roomSalt) {
+            throw new Error('Cannot activate E2EE without complete session material.');
         }
+        derivedKey = material.aesKey;
+        currentFingerprint = material.fingerprint || null;
+        currentAadBytes = encodeAad(material.roomSalt);
+    }
+
+    async function encryptMessage(plainTextData, sessionOverride = null) {
+        const activeKey = sessionOverride ? (sessionOverride.aesKey || sessionOverride) : derivedKey;
+        const aadBytes = sessionOverride && sessionOverride.roomSalt
+            ? encodeAad(sessionOverride.roomSalt)
+            : currentAadBytes;
+
+        if (!activeKey) {
+            throw new Error('Encryption key is not ready.');
+        }
+
+        const c = getCrypto();
+        const encoder = new TextEncoder();
+        const dataToEncrypt = encoder.encode(String(plainTextData));
+        const iv = c.getRandomValues(new Uint8Array(12));
+
+        const params = aadBytes
+            ? { name: 'AES-GCM', iv, additionalData: aadBytes }
+            : { name: 'AES-GCM', iv };
+
+        const encryptedBuffer = await c.subtle.encrypt(params, activeKey, dataToEncrypt);
+
+        return {
+            v: 1,
+            ciphertext: uint8ToBase64(new Uint8Array(encryptedBuffer)),
+            iv: uint8ToBase64(iv),
+        };
+    }
+
+    async function decryptMessage(payloadOrCiphertext, optionalIv = null, sessionOverride = null) {
+        const activeKey = sessionOverride ? (sessionOverride.aesKey || sessionOverride) : derivedKey;
+        const aadBytes = sessionOverride && sessionOverride.roomSalt
+            ? encodeAad(sessionOverride.roomSalt)
+            : currentAadBytes;
+
+        if (!activeKey) {
+            throw new Error('Decryption key is not ready.');
+        }
+
+        let ciphertextBase64;
+        let ivBase64;
+
+        if (typeof payloadOrCiphertext === 'string' && optionalIv !== null) {
+            ciphertextBase64 = payloadOrCiphertext;
+            ivBase64 = optionalIv;
+        } else {
+            let parsed = payloadOrCiphertext;
+            if (typeof parsed === 'string') {
+                parsed = JSON.parse(parsed);
+            }
+            if (!parsed || typeof parsed !== 'object') {
+                throw new Error('Invalid encrypted payload.');
+            }
+            ciphertextBase64 = parsed.ciphertext;
+            ivBase64 = parsed.iv;
+        }
+
+        if (!ciphertextBase64 || !ivBase64) {
+            throw new Error('Encrypted payload missing ciphertext or IV.');
+        }
+
+        const encryptedBytes = base64ToUint8(ciphertextBase64);
+        const ivBytes = base64ToUint8(ivBase64);
+        if (ivBytes.length !== 12) {
+            throw new Error('Invalid AES-GCM IV length (must be 12 bytes).');
+        }
+
+        const params = aadBytes
+            ? { name: 'AES-GCM', iv: ivBytes, additionalData: aadBytes }
+            : { name: 'AES-GCM', iv: ivBytes };
 
         try {
-            const encoder = new TextEncoder();
-            const dataToEncrypt = encoder.encode(plainTextData);
-
-            // GCM requires a unique IV (12 bytes recommended)
-            const iv = window.crypto.getRandomValues(new Uint8Array(12));
-
-            const encryptedBuffer = await window.crypto.subtle.encrypt(
-                {
-                    name: "AES-GCM",
-                    iv: iv
-                },
-                derivedKey,
-                dataToEncrypt
-            );
-
-            // Convert byte arrays to Base64 strings
-            const encryptedArray = Array.from(new Uint8Array(encryptedBuffer));
-            const ivArray = Array.from(iv);
-            
-            const ciphertextBase64 = btoa(String.fromCharCode.apply(null, encryptedArray));
-            const ivBase64 = btoa(String.fromCharCode.apply(null, ivArray));
-
-            return {
-                ciphertext: ciphertextBase64,
-                iv: ivBase64
-            };
-        } catch (error) {
-            console.error("Encryption error:", error);
-            throw error;
+            const plainBuffer = await getCrypto().subtle.decrypt(params, activeKey, encryptedBytes);
+            return new TextDecoder().decode(plainBuffer);
+        } catch {
+            throw new Error('Message decryption failed. Invalid key or corrupted data.');
         }
     }
 
-    /**
-     * Step 3: Message Decryption (AES-GCM)
-     * Takes base64 ciphertext and IV, decrypts it using the PBKDF2 derived key.
-     * Returns the plaintext string.
-     */
-    async function decryptMessage(ciphertextBase64, ivBase64) {
-        if (!derivedKey) {
-            throw new Error("Decryption key is not ready.");
-        }
-
-        try {
-            const encryptedArray = new Uint8Array(atob(ciphertextBase64).split('').map(char => char.charCodeAt(0)));
-            const ivArray = new Uint8Array(atob(ivBase64).split('').map(char => char.charCodeAt(0)));
-
-            const PlainTextBuffer = await window.crypto.subtle.decrypt(
-                { name: "AES-GCM", iv: ivArray },
-                derivedKey,
-                encryptedArray
-            );
-
-            const decoder = new TextDecoder();
-            return decoder.decode(PlainTextBuffer);
-        } catch (error) {
-            console.error("Decryption error:", error);
-            throw new Error("Message decryption failed. Invalid key or corrupted data.");
-        }
-    }
-
-    /**
-     * Helper to check if E2EE encryption key is generated and ready to use.
-     */
     function isE2EEReady() {
         return derivedKey !== null;
     }
 
-    /**
-     * ECDH-based Shared Secret Generation (Issue #2: Improved security)
-     * 
-     * In a production multi-room scenario, this would use:
-     * 1. Server generates ECDH keypair per session
-     * 2. Server sends public key to each client
-     * 3. Each client generates ECDH keypair and sends public key to server
-     * 4. Both clients compute shared secret independently
-     * 5. Shared secret used as input to PBKDF2
-     * 
-     * For this 2-user chat:
-     * - Room password is the shared secret (known to both users only)
-     * - Password never transmitted over network (only authenticated users join)
-     * - PBKDF2 derives AES-GCM key from shared password
-     * - Each user independently derives the same key
-     * 
-     * This is secure because:
-     * - No key material is transmitted over network
-     * - Both users must know the password to derive the key
-     * - Server never sees the password or key
-     */
-    async function generateECDHSharedSecret(password) {
-        // The password IS the shared secret in this protocol
-        // In a future implementation with per-room ECDH:
-        // - User 1 generates: ecdh1_priv, ecdh1_pub
-        // - User 2 generates: ecdh2_priv, ecdh2_pub
-        // - Both exchange public keys via server
-        // - User 1 computes: shared_secret = ECDH(ecdh1_priv, ecdh2_pub)
-        // - User 2 computes: shared_secret = ECDH(ecdh2_priv, ecdh1_pub)
-        // - Result: shared_secret is identical and never transmitted
-        
-        return password;  // For now, password = shared secret
+    function getFingerprint() {
+        return currentFingerprint;
+    }
+
+    function clearKey() {
+        derivedKey = null;
+        currentFingerprint = null;
+        currentAadBytes = null;
     }
 
     return {
-        deriveKeyFromPassword,
+        isAvailable,
+        deriveSessionMaterial,
+        activateSession,
         encryptMessage,
         decryptMessage,
-        generateECDHSharedSecret,
-        isE2EEReady
+        isE2EEReady,
+        getFingerprint,
+        clearKey,
+        generatePassphrase,
+        utf8ToBase64Url,
+        base64UrlToUtf8,
     };
 })();
+
+if (typeof module !== 'undefined' && module.exports) {
+    module.exports = CryptoService;
+}

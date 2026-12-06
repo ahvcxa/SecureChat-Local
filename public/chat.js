@@ -1,37 +1,108 @@
 /**
- * chat.js
- * Socket.io & User Interface Integration
- * 
- * v3: PBKDF2 + localStorage hybrid approach
- * - Encryption key is derived from the room secret (works in incognito tabs)
- * - Messages are saved to localStorage (device-level history)
- * - When a user leaves, the DB is cleared (third-party protection)
- * - Original participants retain their history via localStorage
+ * public/chat.js
+ * Client integration for SecureChat Local (Warm Paper & Ink UI + Zero-Knowledge E2EE).
  */
 
-const socket = io({ autoConnect: false });
+'use strict';
 
-// UI Elements
+const socket = io({ autoConnect: true, reconnectionAttempts: 5 });
+
+// DOM Elements
 const loginOverlay = document.getElementById('loginOverlay');
-const loginForm = document.getElementById('loginForm');
-const roomSecretInput = document.getElementById('roomSecretInput');
-const roomSecretGroup = document.getElementById('roomSecretGroup');
-const nicknameInput = document.getElementById('nicknameInput');
+const loginHeading = document.getElementById('loginHeading');
 const loginSubtitle = document.getElementById('loginSubtitle');
+const cryptoWarning = document.getElementById('cryptoWarning');
+const loginForm = document.getElementById('loginForm');
+const nicknameInput = document.getElementById('nicknameInput');
+const roomSecretGroup = document.getElementById('roomSecretGroup');
+const roomSecretInput = document.getElementById('roomSecretInput');
+const generateSecretBtn = document.getElementById('generateSecretBtn');
+const toggleSecretBtn = document.getElementById('toggleSecretBtn');
 const joinBtn = document.getElementById('joinBtn');
-const chatContainer = document.getElementById('chatContainer');
-const messageInput = document.getElementById('messageInput');
-const sendMessageBtn = document.getElementById('sendMessageBtn');
+
 const statusBadge = document.getElementById('statusBadge');
 const statusText = document.getElementById('statusText');
-const errorToast = document.getElementById('errorToast');
+const fingerprintChip = document.getElementById('fingerprintChip');
+const fingerprintText = document.getElementById('fingerprintText');
 const copyInviteBtn = document.getElementById('copyInviteBtn');
+const muteBtn = document.getElementById('muteBtn');
+const muteIconOn = document.getElementById('muteIconOn');
+const muteIconOff = document.getElementById('muteIconOff');
+const themeBtn = document.getElementById('themeBtn');
+const entryThemeBtn = document.getElementById('entryThemeBtn');
+const shutdownBtn = document.getElementById('shutdownBtn');
 
-// Issue #8: Notification System
+const chatContainer = document.getElementById('chatContainer');
+const typingBar = document.getElementById('typingBar');
+const actionsBtn = document.getElementById('actionsBtn');
+const actionsMenu = document.getElementById('actionsMenu');
+const emojiBtn = document.getElementById('emojiBtn');
+const emojiPopover = document.getElementById('emojiPopover');
+const emojiGrid = document.getElementById('emojiGrid');
+const messageInput = document.getElementById('messageInput');
+const sendMessageBtn = document.getElementById('sendMessageBtn');
+const toastEl = document.getElementById('toast');
+
+const deleteAllModal = document.getElementById('deleteAllModal');
+const deleteAllMsg = document.getElementById('deleteAllMsg');
+const deleteAllAccept = document.getElementById('deleteAllAccept');
+const deleteAllReject = document.getElementById('deleteAllReject');
+
+const shutdownModal = document.getElementById('shutdownModal');
+const shutdownCancel = document.getElementById('shutdownCancel');
+const shutdownConfirm = document.getElementById('shutdownConfirm');
+
+const ACK_TIMEOUT_MS = 8000;
+
+// Emoji Data
+const EMOJI_SHORTCUTS = {
+    ':smile:': '😄', ':grin:': '😁', ':laugh:': '😂', ':wink:': '😉',
+    ':cool:': '😎', ':thinking:': '🤔', ':cry:': '😢', ':party:': '🥳',
+    ':heart:': '❤️', ':thumbsup:': '👍', ':thumbsdown:': '👎', ':ok:': '👌',
+    ':clap:': '👏', ':pray:': '🙏', ':wave:': '👋', ':fire:': '🔥',
+    ':star:': '⭐', ':sparkles:': '✨', ':rocket:': '🚀', ':check:': '✅',
+    ':x:': '❌', ':warning:': '⚠️', ':lock:': '🔒', ':key:': '🔑',
+    ':coffee:': '☕',
+};
+
+const COMMON_EMOJIS = [
+    '😀', '😁', '😂', '😄', '😊', '😉', '😍', '😎',
+    '🤔', '😢', '🥳', '😴', '👍', '👎', '👌', '👏',
+    '🙏', '👋', '🤝', '🫶', '❤️', '🔥', '⭐', '✨',
+    '🎉', '🚀', '💡', '✅', '❌', '⚠️', '🔒', '☕',
+];
+
+// Session State (strictly RAM-only; zero plaintext persisted to disk)
+let isJoined = false;
+let isJoining = false;
+let isSending = false;
+let mySocketId = null;
+let myNickname = null;
+let activeRoomSecret = null;
+let pendingInviteToken = null;
+let pendingInviteSecret = null;
+let serverInfo = {
+    hasRoom: false,
+    userCount: 0,
+    maxUsers: 2,
+    roomSalt: null,
+    canShutdown: false,
+    shutdownToken: null,
+};
+
+let lastMessageSender = null;
+let lastMessageType = null;
+let lastMessageGroupElement = null;
+let toastTimer = null;
+let typingTimeout = null;
+let isCurrentlyTyping = false;
+
+// ==========================================================================
+// Notification Manager
+// ==========================================================================
+
 class NotificationManager {
     constructor() {
-        this.tabNotificationsEnabled = true;
-        this.browserNotificationsEnabled = true;
         this.audioAlertsEnabled = true;
         this.newMessageCount = 0;
         this.originalTitle = document.title;
@@ -41,53 +112,42 @@ class NotificationManager {
 
     async requestPermissions() {
         if ('Notification' in window && Notification.permission === 'default') {
-            const permission = await Notification.requestPermission();
-            this.browserNotificationsEnabled = permission === 'granted';
+            try {
+                await Notification.requestPermission();
+            } catch {
+                // Ignore blocked permission prompts
+            }
         }
     }
 
-    onNewMessage(senderNick, messagePreview) {
-        // Don't notify if app is focused
-        if (document.hasFocus()) {
-            return;
-        }
+    onNewMessage(senderNick) {
+        if (document.hasFocus()) return;
 
-        // Tab title notification
-        if (this.tabNotificationsEnabled) {
-            this.updateTabNotification();
-        }
-
-        // Browser notification
-        if (this.browserNotificationsEnabled && 'Notification' in window && Notification.permission === 'granted') {
-            new Notification(`${senderNick} sent a message`, {
-                body: messagePreview.substring(0, 100),
-                icon: '/favicon.ico',
-                tag: 'securechat-message',
-                requireInteraction: false
-            });
-        }
-
-        // Audio alert
-        if (this.audioAlertsEnabled) {
-            this.playAudioAlert();
-        }
-    }
-
-    updateTabNotification() {
         this.newMessageCount++;
-        document.title = `(${this.newMessageCount}) 💬 ${this.originalTitle}`;
-
-        // Start blinking effect if not already
+        document.title = `(${this.newMessageCount}) ${this.originalTitle}`;
         if (!this.blinkInterval) {
-            let visible = false;
+            let showCount = false;
             this.blinkInterval = setInterval(() => {
-                if (visible) {
-                    document.title = `(${this.newMessageCount}) 💬 ${this.originalTitle}`;
-                } else {
-                    document.title = this.originalTitle;
-                }
-                visible = !visible;
-            }, 800);
+                document.title = showCount
+                    ? `(${this.newMessageCount}) ${this.originalTitle}`
+                    : this.originalTitle;
+                showCount = !showCount;
+            }, 900);
+        }
+
+        if ('Notification' in window && Notification.permission === 'granted') {
+            try {
+                new Notification('SecureChat Local', {
+                    body: `${senderNick} yeni şifreli mesaj gönderdi`,
+                    tag: 'securechat-message',
+                });
+            } catch {
+                // Ignore notification errors
+            }
+        }
+
+        if (this.audioAlertsEnabled) {
+            this.playChime();
         }
     }
 
@@ -100,13 +160,15 @@ class NotificationManager {
         document.title = this.originalTitle;
     }
 
-    playAudioAlert() {
+    playChime() {
         try {
-            const ctx = this.audioContext || new (window.AudioContext || window.webkitAudioContext)();
-            if (!this.audioContext) this.audioContext = ctx;
+            const AudioCtx = window.AudioContext || window.webkitAudioContext;
+            if (!AudioCtx) return;
+            if (!this.audioContext) this.audioContext = new AudioCtx();
+            const ctx = this.audioContext;
+            if (ctx.state === 'suspended') ctx.resume();
 
-            // Two-tone pleasant chime: high note (880 Hz) then resolution note (660 Hz)
-            [{ freq: 880, t: 0 }, { freq: 660, t: 0.13 }].forEach(({ freq, t }) => {
+            [{ freq: 784, t: 0 }, { freq: 587, t: 0.12 }].forEach(({ freq, t }) => {
                 const osc = ctx.createOscillator();
                 const gain = ctx.createGain();
                 osc.connect(gain);
@@ -115,706 +177,918 @@ class NotificationManager {
                 osc.frequency.value = freq;
                 const start = ctx.currentTime + t;
                 gain.gain.setValueAtTime(0, start);
-                gain.gain.linearRampToValueAtTime(0.22, start + 0.01);
-                gain.gain.exponentialRampToValueAtTime(0.001, start + 0.28);
+                gain.gain.linearRampToValueAtTime(0.16, start + 0.01);
+                gain.gain.exponentialRampToValueAtTime(0.001, start + 0.22);
                 osc.start(start);
-                osc.stop(start + 0.28);
+                osc.stop(start + 0.22);
             });
-        } catch (e) {
-            console.warn('Audio playback not available:', e);
+        } catch {
+            // Audio unavailable
         }
-    }
-
-    setTabNotifications(enabled) {
-        this.tabNotificationsEnabled = enabled;
-        if (!enabled) {
-            this.clearTabNotification();
-        }
-    }
-
-    setBrowserNotifications(enabled) {
-        this.browserNotificationsEnabled = enabled;
-    }
-
-    setAudioAlerts(enabled) {
-        this.audioAlertsEnabled = enabled;
     }
 }
 
 const notificationManager = new NotificationManager();
 
-// State
-let isJoined = false;
-let mySocketId = null;
-let myNickname = null;
-let pendingInviteToken = null;
+// ==========================================================================
+// Theme Management (persists only visual preference, never chat content)
+// ==========================================================================
 
-// localStorage key
-const STORAGE_KEY = 'securechat_messages';
+const THEME_STORAGE_KEY = 'securechat_theme';
 
-// Task #3: Emoji shortcut map — type :name: in a message to insert the emoji
-const EMOJI_SHORTCUTS = {
-    ':smile:': '😄', ':grin:': '😁', ':laugh:': '😂', ':rofl:': '🤣',
-    ':wink:': '😉', ':cool:': '😎', ':thinking:': '🤔', ':cry:': '😢',
-    ':angry:': '😠', ':heart_eyes:': '😍', ':party:': '🥳', ':sleep:': '😴',
-    ':heart:': '❤️', ':thumbsup:': '👍', ':thumbsdown:': '👎', ':ok:': '👌',
-    ':clap:': '👏', ':pray:': '🙏', ':wave:': '👋', ':facepalm:': '🤦',
-    ':fire:': '🔥', ':star:': '⭐', ':sparkles:': '✨', ':tada:': '🎉',
-    ':rocket:': '🚀', ':bulb:': '💡', ':eyes:': '👀', ':shrug:': '🤷',
-    ':check:': '✅', ':x:': '❌', ':warning:': '⚠️', ':lock:': '🔒',
-    ':key:': '🔑', ':coffee:': '☕', ':pizza:': '🍕', ':sun:': '☀️',
-};
-
-function processEmojiShortcuts(text) {
-    return text.replace(/:[a-z_]+:/g, match => EMOJI_SHORTCUTS[match] ?? match);
+function applyTheme(theme) {
+    const resolved = theme === 'dark' ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', resolved);
+    try {
+        localStorage.setItem(THEME_STORAGE_KEY, resolved);
+    } catch {
+        // Ignore storage errors
+    }
 }
 
-// Invite token via URL
-const urlParams = new URLSearchParams(window.location.search);
-const inviteQuery = urlParams.get('invite');
-if (inviteQuery) {
-    pendingInviteToken = inviteQuery;
-    if (window.history && window.history.replaceState) {
+function initTheme() {
+    let saved = null;
+    try {
+        saved = localStorage.getItem(THEME_STORAGE_KEY);
+    } catch {
+        saved = null;
+    }
+    if (saved === 'dark' || saved === 'light') {
+        applyTheme(saved);
+    } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+        applyTheme('dark');
+    } else {
+        applyTheme('light');
+    }
+}
+
+function toggleTheme() {
+    const current = document.documentElement.getAttribute('data-theme');
+    applyTheme(current === 'dark' ? 'light' : 'dark');
+}
+
+themeBtn.addEventListener('click', toggleTheme);
+entryThemeBtn.addEventListener('click', toggleTheme);
+initTheme();
+
+// ==========================================================================
+// Invite URL Parsing (?invite=<token>#k=<base64urlSecret>)
+// ==========================================================================
+
+function parseInviteFromLocation() {
+    const params = new URLSearchParams(window.location.search);
+    const inviteToken = params.get('invite');
+    let inviteSecret = null;
+    let hasFragmentKey = false;
+
+    if (window.location.hash && window.location.hash.length > 1) {
+        const hashParams = new URLSearchParams(window.location.hash.slice(1));
+        const encodedKey = hashParams.get('k');
+        if (encodedKey) {
+            hasFragmentKey = true;
+            try {
+                inviteSecret = CryptoService.base64UrlToUtf8(encodedKey);
+            } catch {
+                inviteSecret = null;
+            }
+        }
+    }
+
+    if (inviteToken) {
+        pendingInviteToken = inviteToken;
+        pendingInviteSecret = inviteSecret;
+    }
+
+    // Always scrub invite token and/or #k secret fragment from browser URL bar
+    if ((inviteToken || hasFragmentKey) && window.history && window.history.replaceState) {
         window.history.replaceState({}, document.title, window.location.pathname);
     }
 }
 
-function applyLoginMode() {
-    const inviteMode = Boolean(pendingInviteToken);
-    if (roomSecretGroup) {
-        roomSecretGroup.style.display = inviteMode ? 'none' : '';
-    }
-    if (roomSecretInput) {
-        roomSecretInput.required = !inviteMode;
-    }
-    if (loginSubtitle) {
-        loginSubtitle.textContent = inviteMode
-            ? 'Invite link detected. Enter your nickname to join securely.'
-            : 'Join the E2EE-secured private chat.';
-    }
-}
+parseInviteFromLocation();
 
-applyLoginMode();
+// ==========================================================================
+// UI Helpers
+// ==========================================================================
 
-// Copy Invite Link
-if (copyInviteBtn) {
-    copyInviteBtn.addEventListener('click', () => {
-        if (!socket.connected || !isJoined) {
-            showToast('Join room first to create invite links.');
-            return;
-        }
-
-        socket.emit('create_invite', (response) => {
-            if (!response || !response.success) {
-                showToast(response?.error || 'Failed to create invite link.');
-                return;
-            }
-
-            const inviteUrl = window.location.origin + window.location.pathname + '?invite=' + encodeURIComponent(response.token);
-            navigator.clipboard.writeText(inviteUrl).then(() => {
-                showToast('Invite link copied! Valid for 5 minutes, single-use.', 4500, 'success');
-            }).catch(() => {
-                showToast('Failed to copy invite link.');
-            });
-        });
-    });
-}
-
-// --- localStorage Message History ---
-
-// Detect incognito/private mode
-function isIncognitoMode() {
-    return new Promise((resolve) => {
-        const fs = window.RequestFileSystem || window.webkitRequestFileSystem;
-        if (!fs) {
-            resolve(false);
-            return;
-        }
-        fs(window.TEMPORARY, 100, () => resolve(false), () => resolve(true));
-    });
-}
-
-// Choose storage: sessionStorage (normal), Memory (incognito)
-// Issue #5: Improved privacy - messages don't persist after tab close
-let storage = sessionStorage;
-let useMemoryStorage = false;
-const memoryCache = { [STORAGE_KEY]: [] };
-
-async function initializeStorage() {
-    const isIncognito = await isIncognitoMode();
-    if (isIncognito) {
-        useMemoryStorage = true;
-        console.log('Incognito mode detected. Using memory-only storage.');
-    }
-}
-
-initializeStorage();
-
-function saveMessageToStorage(text, type, timestamp) {
-    try {
-        const messages = useMemoryStorage
-            ? memoryCache[STORAGE_KEY] || []
-            : JSON.parse(storage.getItem(STORAGE_KEY) || '[]');
-        
-        messages.push({ text, type, timestamp: timestamp || new Date().toISOString() });
-        
-        // Max 500 messages per device
-        if (messages.length > 500) messages.splice(0, messages.length - 500);
-        
-        if (useMemoryStorage) {
-            memoryCache[STORAGE_KEY] = messages;
-        } else {
-            storage.setItem(STORAGE_KEY, JSON.stringify(messages));
-        }
-    } catch (e) {
-        // Storage may not work in some scenarios — continue silently
-        console.warn('Storage unavailable, using memory cache');
-        memoryCache[STORAGE_KEY] = memoryCache[STORAGE_KEY] || [];
-        memoryCache[STORAGE_KEY].push({ text, type, timestamp });
-    }
-}
-
-function loadMessagesFromStorage() {
-    try {
-        if (useMemoryStorage) {
-            return memoryCache[STORAGE_KEY] || [];
-        }
-        const messages = JSON.parse(storage.getItem(STORAGE_KEY) || '[]');
-        return messages;
-    } catch (e) {
-        return [];
-    }
-}
-
-// Clear sessionStorage when user closes/refreshes the page
-// Issue #5: Enhanced privacy - no persistent plaintext messages
-window.addEventListener('beforeunload', () => {
-    try {
-        if (!useMemoryStorage) {
-            storage.removeItem(STORAGE_KEY);
-        }
-    } catch (e) {
-        // Ignore errors
-    }
-    memoryCache[STORAGE_KEY] = [];
-});
-
-// Issue #8: Clear notifications when app is focused
-window.addEventListener('focus', () => {
-    notificationManager.clearTabNotification();
-    // Task #2: Refresh relative timestamps immediately when tab regains focus
-    document.querySelectorAll('.message-time[data-ts]').forEach(el => {
-        el.textContent = formatSmartTime(el.dataset.ts);
-    });
-});
-
-// Task #1: Mute/unmute sound toggle
-const muteBtn = document.getElementById('muteBtn');
-if (muteBtn) {
-    muteBtn.addEventListener('click', () => {
-        const willMute = notificationManager.audioAlertsEnabled;
-        notificationManager.setAudioAlerts(!willMute);
-        muteBtn.textContent = willMute ? '🔕' : '🔔';
-        muteBtn.title = willMute ? 'Sound muted — click to unmute' : 'Sound alerts on — click to mute';
-        muteBtn.classList.toggle('muted', willMute);
-    });
-}
-
-// Task #2: Refresh relative timestamps every 30 seconds
-setInterval(() => {
-    document.querySelectorAll('.message-time[data-ts]').forEach(el => {
-        el.textContent = formatSmartTime(el.dataset.ts);
-    });
-}, 30000);
-
-// --- Utility Functions ---
-
-function showToast(message, duration = 3000, type = 'error') {
-    errorToast.textContent = message;
-    errorToast.style.backgroundColor = type === 'success' ? 'var(--accent-success)' : 'var(--accent-danger)';
-    errorToast.classList.add('show');
-    setTimeout(() => {
-        errorToast.classList.remove('show');
+function showToast(message, duration = 3400, variant = 'error') {
+    toastEl.textContent = message;
+    toastEl.className = `toast is-visible toast--${variant}`;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+        toastEl.classList.remove('is-visible');
     }, duration);
 }
 
-function updateStatus(status) {
-    statusBadge.className = 'status-badge ' + status;
-    if (status === 'connected') statusText.textContent = "Connected";
-    else if (status === 'disconnected') statusText.textContent = "Disconnected";
-    else if (status === 'e2ee-ready') statusText.textContent = "E2EE Active";
-    else if (status === 'waiting') statusText.textContent = "Waiting for Peer";
+function updateStatus(mode, label) {
+    statusBadge.className = 'status-pill';
+    if (mode === 'ready') {
+        statusBadge.classList.add('is-ready');
+        statusText.textContent = label || 'E2EE Aktif';
+    } else if (mode === 'waiting') {
+        statusBadge.classList.add('is-waiting');
+        statusText.textContent = label || 'Karşı taraf bekleniyor (1/2)';
+    } else {
+        statusBadge.classList.add('is-offline');
+        statusText.textContent = label || 'Bağlı değil';
+    }
 }
 
-// Task #2: Smart relative timestamp ("Just now", "2m ago", "14:30", "Apr 14")
-function formatSmartTime(dateString) {
-    if (!dateString) return 'Just now';
-    try {
-        const d = new Date(dateString.endsWith('Z') ? dateString : dateString + 'Z');
-        const diffSec = Math.floor((Date.now() - d.getTime()) / 1000);
-        if (diffSec < 10) return 'Just now';
-        if (diffSec < 60) return `${diffSec}s ago`;
-        const diffMin = Math.floor(diffSec / 60);
-        if (diffMin < 60) return `${diffMin}m ago`;
-        const diffHr = Math.floor(diffMin / 60);
-        if (diffHr < 24) return d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
-        return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-    } catch { return 'Now'; }
+function updateRoomStatusFromParticipants(participants) {
+    const list = Array.isArray(participants) ? participants : [];
+    const peer = list.find((p) => p.id !== mySocketId);
+    const hasSpace = list.length < serverInfo.maxUsers;
+
+    copyInviteBtn.classList.toggle('hidden', !isJoined || !hasSpace);
+    if (peer) {
+        updateStatus('ready', `E2EE · ${peer.nickname}`);
+        removeEmptyRoomCard();
+    } else {
+        updateStatus('waiting', 'Karşı taraf bekleniyor (1/2)');
+    }
 }
 
-// Full date shown on hover tooltip
-function formatFullDateTime(dateString) {
-    if (!dateString) return '';
+function setComposerEnabled(enabled) {
+    messageInput.disabled = !enabled;
+    sendMessageBtn.disabled = !enabled;
+    actionsBtn.disabled = !enabled;
+    emojiBtn.disabled = !enabled;
+}
+
+function autoResizeTextarea() {
+    messageInput.style.height = 'auto';
+    messageInput.style.height = `${Math.min(messageInput.scrollHeight, 132)}px`;
+}
+
+function formatSmartTime(isoString) {
+    if (!isoString) return 'Şimdi';
+    const d = new Date(isoString);
+    if (Number.isNaN(d.getTime())) return 'Şimdi';
+    const diffSec = Math.floor((Date.now() - d.getTime()) / 1000);
+    if (diffSec < 15) return 'Şimdi';
+    if (diffSec < 60) return `${diffSec}sn`;
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return `${diffMin}dk`;
+    return d.toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' });
+}
+
+function formatFullDateTime(isoString) {
+    if (!isoString) return '';
+    const d = new Date(isoString);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleString('tr-TR', {
+        day: '2-digit',
+        month: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+    });
+}
+
+function processEmojiShortcuts(text) {
+    return text.replace(/:[a-z_]+:/g, (match) => EMOJI_SHORTCUTS[match] ?? match);
+}
+
+function closePopovers() {
+    actionsMenu.classList.add('hidden');
+    actionsBtn.setAttribute('aria-expanded', 'false');
+    emojiPopover.classList.add('hidden');
+    emojiBtn.setAttribute('aria-expanded', 'false');
+}
+
+function refreshEntryMode() {
+    const cryptoReady = CryptoService.isAvailable();
+    cryptoWarning.classList.toggle('hidden', cryptoReady);
+
+    const hasInviteWithKey = Boolean(pendingInviteToken && pendingInviteSecret);
+    const hasInviteWithoutKey = Boolean(pendingInviteToken && !pendingInviteSecret);
+    const isFull = serverInfo.userCount >= serverInfo.maxUsers;
+
+    if (hasInviteWithKey) {
+        loginHeading.textContent = 'Davetle Güvenli Katılım';
+        loginSubtitle.textContent = 'Tek kullanımlık davet anahtarı algılandı. Sadece görünen adınızı girip sohbete katılın.';
+        roomSecretGroup.classList.add('hidden');
+        roomSecretInput.required = false;
+        if (!isJoining) joinBtn.textContent = 'Davetle Katıl';
+    } else if (hasInviteWithoutKey) {
+        loginHeading.textContent = 'Davetle Katıl';
+        loginSubtitle.textContent = 'Davet kodu bulundu ancak parola bağlantıda yok; oda parolasını manuel girin.';
+        roomSecretGroup.classList.remove('hidden');
+        generateSecretBtn.classList.add('hidden');
+        roomSecretInput.required = true;
+        if (!isJoining) joinBtn.textContent = 'Davetle Katıl';
+    } else if (isFull) {
+        loginHeading.textContent = 'Oda Şu An Dolu (2/2)';
+        loginSubtitle.textContent = 'İki kullanıcı sohbeti aktif. Katılımcılardan biri ayrıldığında tekrar deneyebilirsiniz.';
+        roomSecretGroup.classList.remove('hidden');
+        generateSecretBtn.classList.add('hidden');
+        roomSecretInput.required = true;
+        if (!isJoining) joinBtn.textContent = 'Tekrar Dene';
+    } else if (serverInfo.hasRoom) {
+        loginHeading.textContent = 'Aktif Odaya Katıl';
+        loginSubtitle.textContent = 'Odada 1 kişi bekliyor. Ortak oda parolasını girerek uçtan uca şifreli sohbete bağlanın.';
+        roomSecretGroup.classList.remove('hidden');
+        generateSecretBtn.classList.add('hidden');
+        roomSecretInput.required = true;
+        if (!isJoining) joinBtn.textContent = 'Odaya Katıl';
+    } else {
+        loginHeading.textContent = 'Yeni Şifreli Oda Kur';
+        loginSubtitle.textContent = 'İlk katılan olarak oda parolasını siz belirlersiniz. Parola sunucuya asla gönderilmez.';
+        roomSecretGroup.classList.remove('hidden');
+        generateSecretBtn.classList.remove('hidden');
+        roomSecretInput.required = true;
+        if (!isJoining) joinBtn.textContent = 'Odayı Başlat';
+    }
+
+    joinBtn.disabled = !cryptoReady || isJoining;
+    shutdownBtn.classList.toggle('hidden', !serverInfo.canShutdown);
+}
+
+async function fetchRoomInfo() {
     try {
-        const d = new Date(dateString.endsWith('Z') ? dateString : dateString + 'Z');
-        return d.toLocaleString('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-    } catch { return ''; }
+        const res = await fetch('/api/room-info', { cache: 'no-store' });
+        if (!res.ok) throw new Error('room-info failed');
+        serverInfo = await res.json();
+    } catch {
+        serverInfo.roomSalt = null;
+    }
+    refreshEntryMode();
+    return serverInfo;
+}
+
+// ==========================================================================
+// DOM Message Rendering (strictly createElement + textContent + replaceChildren)
+// ==========================================================================
+
+function resetGroupTracking() {
+    const groups = chatContainer.querySelectorAll('.message-group');
+    if (groups.length === 0) {
+        lastMessageSender = null;
+        lastMessageType = null;
+        lastMessageGroupElement = null;
+        return;
+    }
+    const lastEl = groups[groups.length - 1];
+    if (chatContainer.lastElementChild === lastEl) {
+        lastMessageGroupElement = lastEl;
+        lastMessageSender = lastEl.dataset.sender || null;
+        lastMessageType = lastEl.classList.contains('sent') ? 'sent' : 'received';
+    } else {
+        lastMessageSender = null;
+        lastMessageType = null;
+        lastMessageGroupElement = null;
+    }
+}
+
+function removeEmptyRoomCard() {
+    const existing = document.getElementById('emptyRoomCard');
+    if (existing) existing.remove();
+}
+
+function renderEmptyRoomCard() {
+    removeEmptyRoomCard();
+    const card = document.createElement('div');
+    card.id = 'emptyRoomCard';
+    card.className = 'empty-room-card';
+
+    const title = document.createElement('h3');
+    title.textContent = 'Oda hazır — karşı taraf bekleniyor';
+
+    const desc = document.createElement('p');
+    desc.textContent = 'Tek kullanımlık davet bağlantısını paylaşın. Parola URL parçasında (#) taşınır ve sunucuya ulaşmaz.';
+
+    const actions = document.createElement('div');
+    actions.className = 'empty-room-actions';
+
+    const inviteAction = document.createElement('button');
+    inviteAction.type = 'button';
+    inviteAction.className = 'btn-secondary';
+    inviteAction.textContent = 'Davet Bağlantısını Kopyala';
+    inviteAction.addEventListener('click', createAndCopyInvite);
+
+    actions.appendChild(inviteAction);
+    card.append(title, desc, actions);
+    chatContainer.appendChild(card);
 }
 
 function addSystemMessage(text) {
-    const el = document.createElement('div');
-    el.className = 'system-message';
-    el.textContent = text;
-    chatContainer.appendChild(el);
+    const note = document.createElement('div');
+    note.className = 'system-note';
+    note.textContent = text;
+    chatContainer.appendChild(note);
     chatContainer.scrollTop = chatContainer.scrollHeight;
+    lastMessageSender = null;
+    lastMessageType = null;
+    lastMessageGroupElement = null;
 }
 
-// --- Message Grouping & Display (Issue #7: Optimized timestamp display) ---
+function createLockIcon() {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('width', '10');
+    svg.setAttribute('height', '10');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('aria-hidden', 'true');
 
-// Track last sender and message group
-let lastMessageSender = null;
-let lastMessageTimestamp = null;
-let lastMessageGroupElement = null;
+    const rect = document.createElementNS(ns, 'rect');
+    rect.setAttribute('x', '4');
+    rect.setAttribute('y', '11');
+    rect.setAttribute('width', '16');
+    rect.setAttribute('height', '10');
+    rect.setAttribute('rx', '2');
+    rect.setAttribute('stroke', 'currentColor');
+    rect.setAttribute('stroke-width', '2');
 
-function appendMessage(text, type, timestamp = null, persist = true, senderNick = null) {
-    const currentTimestamp = timestamp || new Date().toISOString();
-    
-    // Check if we should continue the previous message group
-    const shouldContinueGroup = senderNick && senderNick === lastMessageSender;
-    
-    let wrapper;
-    
-    if (shouldContinueGroup && lastMessageGroupElement) {
-        // Add to existing message group
-        wrapper = lastMessageGroupElement;
-        const messagesList = wrapper.querySelector('.messages-list');
-        
-        if (messagesList) {
-            const bubble = document.createElement('div');
-            bubble.className = 'message-bubble';
-            bubble.textContent = text;
-            messagesList.appendChild(bubble);
+    const path = document.createElementNS(ns, 'path');
+    path.setAttribute('d', 'M8 11V7a4 4 0 0 1 8 0v4');
+    path.setAttribute('stroke', 'currentColor');
+    path.setAttribute('stroke-width', '2');
+
+    svg.append(rect, path);
+    return svg;
+}
+
+function appendMessage(text, type, timestamp = null, senderNick = null, messageId = null) {
+    removeEmptyRoomCard();
+    const currentTs = timestamp || new Date().toISOString();
+    const canContinue =
+        Boolean(senderNick) &&
+        senderNick === lastMessageSender &&
+        type === lastMessageType &&
+        lastMessageGroupElement &&
+        lastMessageGroupElement.isConnected;
+
+    const bubble = document.createElement('div');
+    bubble.className = 'message-bubble';
+    bubble.textContent = text;
+    if (messageId !== null && messageId !== undefined) {
+        bubble.dataset.msgId = String(messageId);
+    }
+
+    if (canContinue) {
+        const list = lastMessageGroupElement.querySelector('.messages-list');
+        if (list) list.appendChild(bubble);
+
+        const timeEl = lastMessageGroupElement.querySelector('.message-time');
+        if (timeEl) {
+            timeEl.dataset.ts = currentTs;
+            timeEl.textContent = formatSmartTime(currentTs);
         }
-        
-        // Update timestamp on last message in group (Task #2: smart time + tooltip)
-        const meta = wrapper.querySelector('.message-meta');
-        if (meta) {
-            const timeEl = meta.querySelector('.message-time');
-            if (timeEl) {
-                timeEl.textContent = formatSmartTime(currentTimestamp);
-                timeEl.dataset.ts = currentTimestamp;
-            }
-            const fullEl = meta.querySelector('.full-datetime');
-            if (fullEl) fullEl.textContent = formatFullDateTime(currentTimestamp);
-        }
+        const fullEl = lastMessageGroupElement.querySelector('.full-datetime');
+        if (fullEl) fullEl.textContent = formatFullDateTime(currentTs);
     } else {
-        // Create new message group
-        wrapper = document.createElement('div');
-        wrapper.className = `message-wrapper ${type}`;
-        if (senderNick) wrapper.setAttribute('data-sender', senderNick);
-        
-        // Display sender name above the message group
+        const group = document.createElement('div');
+        group.className = `message-group ${type}`;
+        if (senderNick) group.dataset.sender = senderNick;
+
         if (senderNick) {
-            const nameEl = document.createElement('div');
-            nameEl.className = 'sender-name';
-            nameEl.style.cssText = 'font-size:0.72rem; margin-bottom:0.2rem; font-weight:600; opacity:0.7;';
-            nameEl.textContent = senderNick;
-            wrapper.appendChild(nameEl);
+            const label = document.createElement('div');
+            label.className = 'sender-label';
+            label.textContent = type === 'sent' ? `${senderNick} (Sen)` : senderNick;
+            group.appendChild(label);
         }
-        
-        // Create messages list container
-        const messagesList = document.createElement('div');
-        messagesList.className = 'messages-list';
-        
-        const bubble = document.createElement('div');
-        bubble.className = 'message-bubble';
-        bubble.textContent = text;
-        messagesList.appendChild(bubble);
-        
-        wrapper.appendChild(messagesList);
-        
-        // Add timestamp and encryption lock
+
+        const list = document.createElement('div');
+        list.className = 'messages-list';
+        list.appendChild(bubble);
+        group.appendChild(list);
+
         const meta = document.createElement('div');
         meta.className = 'message-meta';
-        
-        meta.innerHTML = `
-            <span class="encryption-lock" title="End-to-end encrypted">
-                <svg viewBox="0 0 24 24"><path d="M12 2C9.243 2 7 4.243 7 7V10H6C4.895 10 4 10.895 4 12V20C4 21.105 4.895 22 6 22H18C19.105 22 20 21.105 20 20V12C20 10.895 19.105 10 18 10H17V7C17 4.243 14.757 2 12 2ZM9 7C9 5.346 10.346 4 12 4C13.654 4 15 5.346 15 7V10H9V7ZM12 14C13.105 14 14 14.895 14 16C14 17.105 13.105 18 12 18C10.895 18 10 17.105 10 16C10 14.895 10.895 14 12 14Z"/></svg>
-            </span>
-            <span class="message-time-wrapper">
-                <span class="message-time" data-ts="${currentTimestamp}">${formatSmartTime(currentTimestamp)}</span>
-                <span class="full-datetime">${formatFullDateTime(currentTimestamp)}</span>
-            </span>
-        `;
-        
-        wrapper.appendChild(meta);
-        chatContainer.appendChild(wrapper);
-        
-        // Update group tracking
+
+        const lockWrap = document.createElement('span');
+        lockWrap.className = 'message-lock';
+        lockWrap.title = 'AES-256-GCM uçtan uca şifreli';
+        lockWrap.appendChild(createLockIcon());
+
+        const timeEl = document.createElement('span');
+        timeEl.className = 'message-time';
+        timeEl.dataset.ts = currentTs;
+        timeEl.textContent = formatSmartTime(currentTs);
+
+        const fullEl = document.createElement('span');
+        fullEl.className = 'full-datetime';
+        fullEl.textContent = formatFullDateTime(currentTs);
+
+        meta.append(lockWrap, timeEl, fullEl);
+        group.appendChild(meta);
+        chatContainer.appendChild(group);
+
         lastMessageSender = senderNick;
-        lastMessageGroupElement = wrapper;
+        lastMessageType = type;
+        lastMessageGroupElement = group;
     }
-    
-    lastMessageTimestamp = currentTimestamp;
+
     chatContainer.scrollTop = chatContainer.scrollHeight;
-    
-    // Save message to browser's local storage
-    if (persist) {
-        saveMessageToStorage(text, type, currentTimestamp);
-    }
 }
 
-// --- Message History Loading ---
-
-async function generateAndSendPublicKey() {
-    // Issue #2: ECDH-based E2EE key exchange
-    // Generate a public key for this session (browser-side ECDH)
-    // Note: In a production system, this would use WebCrypto to generate
-    // an actual ECDH keypair. For this simplified version, we use a 
-    // derived public identifier from the room password.
-    
-    try {
-        // Generate a session-specific public key identifier
-        const sessionId = mySocketId;
-        const timestamp = Date.now();
-        const publicKeyIdentifier = btoa(`${sessionId}:${timestamp}`);
-        
-        // Send public key to other user via server
-        socket.emit('send_public_key', { publicKeyPem: publicKeyIdentifier }, (response) => {
-            if (response && response.success) {
-                console.log('Public key sent for E2EE handshake');
+function removeLastBubbleByType(type, targetId = null) {
+    if (targetId !== null && targetId !== undefined) {
+        const exact = chatContainer.querySelector(`.message-group.${type} .message-bubble[data-msg-id="${CSS.escape(String(targetId))}"]`);
+        if (exact) {
+            const group = exact.closest('.message-group');
+            exact.remove();
+            if (group && group.querySelectorAll('.message-bubble').length === 0) {
+                group.remove();
             }
-        });
-    } catch (err) {
-        console.error('Failed to generate public key:', err);
+            resetGroupTracking();
+            return;
+        }
     }
+
+    const groups = chatContainer.querySelectorAll(`.message-group.${type}`);
+    if (groups.length === 0) return;
+    const lastGroup = groups[groups.length - 1];
+    const bubbles = lastGroup.querySelectorAll('.message-bubble');
+    if (bubbles.length > 1) {
+        bubbles[bubbles.length - 1].remove();
+    } else {
+        lastGroup.remove();
+    }
+    resetGroupTracking();
 }
 
-async function loadHistory(serverMessages) {
-    // Priority order:
-    // 1. Encrypted messages from the server (if available and decryptable)
-    // 2. Messages from localStorage (device backup, if server has none)
-    
-    let loaded = false;
-    
-    // Attempt to decrypt messages from the server
-    if (serverMessages && serverMessages.length > 0) {
-        addSystemMessage(`📜 Loading ${serverMessages.length} messages from server...`);
-        let decoded = 0;
-        for (const msg of serverMessages) {
-            try {
-                const encryptedPayload = JSON.parse(msg.payload);
-                const decryptedText = await CryptoService.decryptMessage(encryptedPayload);
-                const type = (msg.nickname === myNickname) ? 'sent' : 'received';
-                appendMessage(decryptedText, type, msg.timestamp, false, msg.nickname || 'Anonymous');
-                decoded++;
-            } catch (err) {
-                console.warn("Failed to decrypt message:", err.message);
-            }
-        }
-        if (decoded > 0) {
-            addSystemMessage(`✅ ${decoded} messages loaded from server.`);
-            loaded = true;
-        }
-    }
-    
-    // If no server messages, load from localStorage (local backup)
-    if (!loaded) {
-        const localMessages = loadMessagesFromStorage();
-        if (localMessages.length > 0) {
-            addSystemMessage(`📱 Loading ${localMessages.length} messages from device history...`);
-            for (const msg of localMessages) {
-                appendMessage(msg.text, msg.type, msg.timestamp, false);
-            }
-            addSystemMessage(`✅ ${localMessages.length} messages loaded from device history.`);
-        }
-    }
-}
+// ==========================================================================
+// Invite Link Creation
+// ==========================================================================
 
-// --- Socket Events ---
-
-socket.on('connect', () => {
-    console.log('Socket connected', socket.id);
-    if (!isJoined) updateStatus('connected');
-});
-
-socket.on('disconnect', () => {
-    updateStatus('disconnected');
-    isJoined = false;
-    loginOverlay.classList.remove('hidden');
-    messageInput.disabled = true;
-    sendMessageBtn.disabled = true;
-    addSystemMessage("⚠️ Server connection lost.");
-});
-
-// When another user leaves
-socket.on('user_left', (data) => {
-    addSystemMessage(`👋 ${data.nickname || 'User'} left the chat.`);
-    updateStatus('waiting');
-});
-
-// When a new user joins the room
-socket.on('user_joined', (data) => {
-    addSystemMessage(`🟢 ${data.nickname || 'User'} joined the room!`);
-    updateStatus('e2ee-ready');
-    
-    // Send public key for E2EE handshake (Issue #2: ECDH key exchange)
-    generateAndSendPublicKey();
-});
-
-socket.on('ecdh_handshake_complete', (data) => {
-    addSystemMessage('🔐 E2EE handshake complete. All messages are now secure.');
-});
-
-
-socket.on('receive_message', async (msgObj) => {
-    if (!CryptoService.isE2EEReady()) {
-        console.warn("Message received but E2EE is not active!", msgObj);
+function createAndCopyInvite() {
+    if (!socket.connected || !isJoined || !activeRoomSecret) {
+        showToast('Davet linki üretmek için önce bir odada olmalısınız.');
         return;
     }
 
-    try {
-        const encryptedPayload = JSON.parse(msgObj.payload);
-        const decryptedText = await CryptoService.decryptMessage(encryptedPayload);
-        appendMessage(decryptedText, 'received', null, true, msgObj.nickname || 'Anonymous');
-        
-        // Issue #8: Send notification if app is not focused
-        notificationManager.onNewMessage(msgObj.nickname || 'Anonymous', decryptedText);
-    } catch(e) {
-        console.error("Failed to decrypt incoming message:", e);
+    socket.timeout(ACK_TIMEOUT_MS).emit('create_invite', (err, response) => {
+        if (err || !response || !response.success) {
+            showToast(response?.error || 'Davet bağlantısı oluşturulamadı.');
+            return;
+        }
+
+        const encodedSecret = CryptoService.utf8ToBase64Url(activeRoomSecret);
+        const inviteUrl = `${window.location.origin}${window.location.pathname}?invite=${encodeURIComponent(response.token)}#k=${encodeURIComponent(encodedSecret)}`;
+
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(inviteUrl).then(() => {
+                showToast('Davet bağlantısı kopyalandı (tek kullanımlık, 5 dk geçerli).', 4200, 'success');
+            }).catch(() => {
+                window.prompt('Davet bağlantısını kopyalayın:', inviteUrl);
+            });
+        } else {
+            window.prompt('Davet bağlantısını kopyalayın:', inviteUrl);
+        }
+    });
+}
+
+copyInviteBtn.addEventListener('click', createAndCopyInvite);
+
+// ==========================================================================
+// Session Reset & Teardown
+// ==========================================================================
+
+function leaveClientSession(systemNotice, options = {}) {
+    isJoined = false;
+    isJoining = false;
+    isSending = false;
+    mySocketId = null;
+    myNickname = null;
+    activeRoomSecret = null;
+    CryptoService.clearKey();
+    notificationManager.clearTabNotification();
+
+    setComposerEnabled(false);
+    closePopovers();
+    deleteAllModal.classList.add('hidden');
+    copyInviteBtn.classList.add('hidden');
+    fingerprintChip.classList.add('hidden');
+    fingerprintText.textContent = '';
+    typingBar.textContent = '';
+    roomSecretInput.value = '';
+
+    chatContainer.replaceChildren();
+    resetGroupTracking();
+    updateStatus('offline', 'Bağlı değil');
+    loginOverlay.classList.remove('hidden');
+
+    if (systemNotice) {
+        showToast(systemNotice, 3800, options.toastVariant || 'info');
     }
-});
 
-// When the other user deletes their own messages
-socket.on('messages_deleted', (data) => {
-    // Remove the other user's message groups from DOM
-    const theirMsgs = chatContainer.querySelectorAll('.message-wrapper.received');
-    theirMsgs.forEach(el => el.remove());
-    
-    // Reset group tracking if we deleted the last group
-    if (lastMessageSender === data.nickname) {
-        lastMessageSender = null;
-        lastMessageGroupElement = null;
-    }
-    
-    addSystemMessage(`🗑️ ${data.nickname} deleted their messages.`);
-});
-
-// When the other user requests to delete all messages (show modal)
-socket.on('delete_all_request', (data) => {
-    const modal = document.getElementById('deleteAllModal');
-    const msgEl = document.getElementById('deleteAllMsg');
-    msgEl.textContent = `${data.nickname} wants to delete the entire chat history. Do you approve?`;
-    modal.classList.remove('hidden');
-
-    // Accept button
-    document.getElementById('deleteAllAccept').onclick = () => {
-        socket.emit('respond_delete_all', { accepted: true, requesterId: data.requesterId });
-        modal.classList.add('hidden');
-    };
-    // Reject button
-    document.getElementById('deleteAllReject').onclick = () => {
-        socket.emit('respond_delete_all', { accepted: false, requesterId: data.requesterId });
-        modal.classList.add('hidden');
-        addSystemMessage('❌ You rejected the deletion request.');
-    };
-});
-
-// All messages deleted (on both sides)
-socket.on('all_messages_deleted', () => {
-    // Remove all messages from DOM
-    const allMsgs = chatContainer.querySelectorAll('.message-wrapper');
-    allMsgs.forEach(el => el.remove());
-    
-    // Reset message group tracking
-    lastMessageSender = null;
-    lastMessageGroupElement = null;
-    
-    // Clear storage (Issue #5: Enhanced privacy with sessionStorage)
-    if (useMemoryStorage) {
-        memoryCache[STORAGE_KEY] = [];
+    if (!options.skipRoomFetch) {
+        fetchRoomInfo();
     } else {
-        storage.removeItem(STORAGE_KEY);
-    }
-    
-    addSystemMessage('🗑️ All chat history has been deleted.');
-});
-
-// When the other user deletes their last message
-socket.on('last_message_deleted', (data) => {
-    // Find the last received message group
-    const theirMsgs = chatContainer.querySelectorAll('.message-wrapper.received');
-    if (theirMsgs.length > 0) {
-        const lastGroup = theirMsgs[theirMsgs.length - 1];
-        const messagesList = lastGroup.querySelector('.messages-list');
-        
-        if (messagesList) {
-            // Remove last message from the group
-            const messages = messagesList.querySelectorAll('.message-bubble');
-            if (messages.length > 1) {
-                // Group has multiple messages, remove last one
-                messages[messages.length - 1].remove();
-            } else {
-                // Last message in group, remove entire group
-                lastGroup.remove();
-                if (lastMessageSender === data.nickname) {
-                    lastMessageSender = null;
-                    lastMessageGroupElement = null;
-                }
-            }
-        }
-    }
-    addSystemMessage(`🗑️ ${data.nickname} deleted their last message.`);
-});
-
-// Deletion request was rejected
-socket.on('delete_all_rejected', (data) => {
-    addSystemMessage(`❌ ${data.nickname} rejected your deletion request.`);
-});
-
-
-// --- DOM Actions & User Interaction ---
-
-// Issue #6: Emoji Support
-class EmojiSupport {
-    constructor() {
-        this.emojiPicker = null;
-        this.isOpen = false;
-        this.initialized = false;
-        this.commonEmojis = [
-            '😀','😁','😂','🤣','😄','😅','😊','😉','😍','🥰','😎','🤔',
-            '😢','😠','😱','🥳','😴','😷','😶','🙄','🤯','😏','😑','🫡',
-            '👍','👎','👌','✌️','🤞','👏','🙏','👋','🤦','🤷','💪','🫶',
-            '❤️','💕','💔','🔥','⭐','✨','💫','🎉','🏆','💡','🚀','⚡',
-            '✅','❌','⚠️','❓','❗','💯','🔒','🔑','📱','💻','☕','🌈',
-        ];
-    }
-
-    init() {
-        if (this.initialized) return;
-        this.initialized = true;
-        // Create emoji picker button (styled by .emoji-button CSS class)
-        const emojiBtn = document.createElement('button');
-        emojiBtn.id = 'emojiBtn';
-        emojiBtn.className = 'emoji-button';
-        emojiBtn.innerHTML = '😊';
-        emojiBtn.title = 'Add emoji (or type :shortcut:)';
-        emojiBtn.setAttribute('aria-label', 'Open emoji picker');
-        emojiBtn.addEventListener('click', (e) => { e.stopPropagation(); this.toggle(); });
-
-        // Insert before send button
-        sendMessageBtn.parentNode.insertBefore(emojiBtn, sendMessageBtn);
-
-        // Create emoji picker popup (positioned absolutely within .input-area)
-        this.emojiPicker = document.createElement('div');
-        this.emojiPicker.id = 'emojiPicker';
-        this.emojiPicker.style.cssText = `
-            position: absolute;
-            background: var(--bg-surface);
-            border: 1px solid var(--border-color);
-            border-radius: 0.75rem;
-            padding: 10px;
-            display: none;
-            flex-wrap: wrap;
-            gap: 3px;
-            width: 272px;
-            max-height: 230px;
-            overflow-y: auto;
-            z-index: 200;
-            bottom: calc(100% + 8px);
-            right: 0;
-            box-shadow: 0 10px 20px rgba(0,0,0,0.25);
-            animation: fadeIn 0.15s ease-out;
-        `;
-
-        // Add emoji buttons
-        this.commonEmojis.forEach(emoji => {
-            const btn = document.createElement('button');
-            btn.textContent = emoji;
-            btn.style.cssText = `
-                background: transparent;
-                border: 1px solid var(--border-color, #3a3a4e);
-                border-radius: 4px;
-                padding: 4px 8px;
-                cursor: pointer;
-                font-size: 16px;
-                transition: background 0.2s;
-            `;
-            
-            btn.addEventListener('mouseover', () => {
-                btn.style.background = 'rgba(255, 255, 255, 0.1)';
-            });
-            btn.addEventListener('mouseout', () => {
-                btn.style.background = 'transparent';
-            });
-            
-            btn.addEventListener('click', (e) => {
-                e.preventDefault();
-                // Insert emoji at cursor position, not just at end
-                const pos = messageInput.selectionStart ?? messageInput.value.length;
-                messageInput.value = messageInput.value.slice(0, pos) + emoji + messageInput.value.slice(pos);
-                messageInput.selectionStart = messageInput.selectionEnd = pos + [...emoji].length;
-                messageInput.focus();
-                this.close();
-            });
-            
-            this.emojiPicker.appendChild(btn);
-        });
-
-        // Shortcut hint at the bottom of the picker
-        const hint = document.createElement('div');
-        hint.style.cssText = 'margin-top:7px; padding-top:7px; border-top:1px solid var(--border-color); font-size:0.65rem; color:var(--text-secondary); text-align:center;';
-        hint.textContent = '\u{1F4A1} Tip: type :smile: :fire: :rocket: for shortcuts';
-        this.emojiPicker.appendChild(hint);
-
-        // Append to .input-area for correct absolute positioning
-        const inputArea = document.querySelector('.input-area');
-        if (inputArea) {
-            if (getComputedStyle(inputArea).position === 'static') inputArea.style.position = 'relative';
-            inputArea.appendChild(this.emojiPicker);
-        } else {
-            document.body.appendChild(this.emojiPicker);
-        }
-
-        // Close on outside click or Escape key
-        document.addEventListener('click', (e) => {
-            if (this.isOpen && !this.emojiPicker.contains(e.target)) this.close();
-        });
-        document.addEventListener('keydown', (e) => {
-            if (e.key === 'Escape' && this.isOpen) this.close();
-        });
-    }
-
-    toggle() {
-        if (this.isOpen) {
-            this.close();
-        } else {
-            this.open();
-        }
-    }
-
-    open() {
-        this.emojiPicker.style.display = 'flex';
-        this.isOpen = true;
-    }
-
-    close() {
-        this.emojiPicker.style.display = 'none';
-        this.isOpen = false;
+        refreshEntryMode();
     }
 }
 
-const emojiSupport = new EmojiSupport();
+// ==========================================================================
+// History Decryption
+// ==========================================================================
+
+async function loadHistory(serverMessages) {
+    if (!Array.isArray(serverMessages) || serverMessages.length === 0) {
+        return;
+    }
+
+    let decodedCount = 0;
+    for (const msg of serverMessages) {
+        try {
+            const decryptedText = await CryptoService.decryptMessage(msg.payload);
+            const isMine = msg.sender_id === mySocketId ||
+                (myNickname && String(msg.nickname || '').toLowerCase() === myNickname.toLowerCase());
+            const type = isMine ? 'sent' : 'received';
+            appendMessage(decryptedText, type, msg.timestamp, msg.nickname || 'Anonymous', msg.id);
+            decodedCount++;
+        } catch (err) {
+            console.warn('Could not decrypt historical message:', err.message);
+        }
+    }
+
+    if (decodedCount > 0) {
+        addSystemMessage(`${decodedCount} şifreli geçmiş mesaj çözüldü.`);
+    }
+}
+
+// ==========================================================================
+// Socket Events
+// ==========================================================================
+
+socket.on('connect_error', () => {
+    isJoining = false;
+    refreshEntryMode();
+    showToast('Yerel sunucuya bağlanılamadı. Sunucunun açık olduğundan emin olun.');
+});
+
+socket.on('disconnect', () => {
+    if (isJoined) {
+        leaveClientSession('Sunucu bağlantısı kesildi.');
+    } else if (isJoining) {
+        isJoining = false;
+        refreshEntryMode();
+    }
+});
+
+socket.on('room_info_changed', (info) => {
+    if (!info || isJoined) return;
+    serverInfo = {
+        ...serverInfo,
+        hasRoom: Boolean(info.hasRoom),
+        userCount: Number(info.userCount || 0),
+        maxUsers: Number(info.maxUsers || 2),
+        roomSalt: info.roomSalt || serverInfo.roomSalt,
+    };
+    refreshEntryMode();
+});
+
+socket.on('server_shutting_down', () => {
+    if (socket.io && socket.io.opts) {
+        socket.io.opts.reconnection = false;
+    }
+    leaveClientSession('Yerel sunucu kapatıldı. Bu pencereyi güvenle kapatabilirsiniz.', {
+        skipRoomFetch: true,
+        toastVariant: 'success',
+    });
+});
+
+socket.on('user_joined', (data) => {
+    addSystemMessage(`${data.nickname || 'Katılımcı'} odaya katıldı.`);
+    updateRoomStatusFromParticipants(data.participants);
+});
+
+socket.on('user_left', (data) => {
+    typingBar.textContent = '';
+    addSystemMessage(`${data.nickname || 'Katılımcı'} odadan ayrıldı.`);
+    updateRoomStatusFromParticipants(data.participants);
+});
+
+socket.on('peer_typing', (data) => {
+    if (!isJoined) return;
+    typingBar.textContent = data && data.isTyping
+        ? `${data.nickname || 'Karşı taraf'} yazıyor...`
+        : '';
+});
+
+socket.on('receive_message', async (msgObj) => {
+    if (!CryptoService.isE2EEReady()) return;
+    typingBar.textContent = '';
+    try {
+        const decryptedText = await CryptoService.decryptMessage(msgObj.payload);
+        appendMessage(decryptedText, 'received', msgObj.timestamp, msgObj.nickname || 'Anonymous', msgObj.id);
+        notificationManager.onNewMessage(msgObj.nickname || 'Katılımcı');
+    } catch (err) {
+        console.error('Failed to decrypt incoming message:', err);
+        addSystemMessage('Gelen bir mesajın şifresi çözülemedi.');
+    }
+});
+
+socket.on('messages_deleted', (data) => {
+    chatContainer.querySelectorAll('.message-group.received').forEach((el) => el.remove());
+    resetGroupTracking();
+    addSystemMessage(`${data.nickname || 'Karşı taraf'} kendi mesajlarını sildi.`);
+});
+
+socket.on('last_message_deleted', (data) => {
+    removeLastBubbleByType('received', data?.deletedId ?? null);
+    addSystemMessage(`${data.nickname || 'Karşı taraf'} son mesajını sildi.`);
+});
+
+socket.on('delete_all_request', (data) => {
+    deleteAllMsg.textContent = `${data.nickname || 'Karşı taraf'} tüm sohbet geçmişini her iki taraftan silmek istiyor. Onaylıyor musunuz?`;
+    deleteAllModal.classList.remove('hidden');
+});
+
+socket.on('delete_all_cancelled', () => {
+    deleteAllModal.classList.add('hidden');
+});
+
+socket.on('all_messages_deleted', () => {
+    deleteAllModal.classList.add('hidden');
+    chatContainer.querySelectorAll('.message-group').forEach((el) => el.remove());
+    resetGroupTracking();
+    addSystemMessage('Tüm sohbet geçmişi temizlendi.');
+});
+
+socket.on('delete_all_rejected', (data) => {
+    addSystemMessage(`${data.nickname || 'Karşı taraf'} tüm mesajları silme talebini reddetti.`);
+});
+
+// ==========================================================================
+// Modal Actions
+// ==========================================================================
+
+function rejectPendingDeleteAll() {
+    if (deleteAllModal.classList.contains('hidden')) return;
+    socket.emit('respond_delete_all', { accepted: false });
+    deleteAllModal.classList.add('hidden');
+    addSystemMessage('Silme talebini reddettiniz.');
+}
+
+deleteAllAccept.addEventListener('click', () => {
+    socket.timeout(ACK_TIMEOUT_MS).emit('respond_delete_all', { accepted: true }, (err, res) => {
+        if (err || (res && !res.success)) {
+            showToast(res?.error || 'İşlem tamamlanamadı.');
+        }
+    });
+    deleteAllModal.classList.add('hidden');
+});
+
+deleteAllReject.addEventListener('click', rejectPendingDeleteAll);
+
+shutdownBtn.addEventListener('click', () => {
+    shutdownModal.classList.remove('hidden');
+});
+
+shutdownCancel.addEventListener('click', () => {
+    shutdownModal.classList.add('hidden');
+});
+
+shutdownConfirm.addEventListener('click', async () => {
+    shutdownModal.classList.add('hidden');
+    if (!serverInfo.shutdownToken) {
+        showToast('Sunucu kapatma yetkisi yalnızca yerel makinede geçerlidir.');
+        return;
+    }
+    try {
+        const res = await fetch('/api/shutdown', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-Shutdown-Token': serverInfo.shutdownToken,
+            },
+            body: JSON.stringify({ token: serverInfo.shutdownToken }),
+        });
+        if (!res.ok) {
+            const errBody = await res.json().catch(() => null);
+            showToast(errBody?.error || 'Sunucu kapatma yetkisi reddedildi.');
+            return;
+        }
+        if (socket.io && socket.io.opts) {
+            socket.io.opts.reconnection = false;
+        }
+        leaveClientSession('Yerel sunucu kapatıldı. Sekmeyi güvenle kapatabilirsiniz.', {
+            skipRoomFetch: true,
+            toastVariant: 'success',
+        });
+        if (socket.connected) socket.disconnect();
+    } catch {
+        showToast('Sunucu kapatma isteği gönderilemedi.');
+    }
+});
+
+// ==========================================================================
+// Commands & Message Sending
+// ==========================================================================
+
+function executeCommand(cmd) {
+    closePopovers();
+    if (!isJoined) return;
+
+    if (cmd === '/deletelast') {
+        socket.timeout(ACK_TIMEOUT_MS).emit('delete_last_message', (err, response) => {
+            if (!err && response && response.success) {
+                removeLastBubbleByType('sent', response.deletedId);
+                addSystemMessage('Son mesajınız silindi.');
+            } else {
+                showToast(response?.error || 'Silinecek mesaj bulunamadı.');
+            }
+        });
+        return;
+    }
+
+    if (cmd === '/delete') {
+        socket.timeout(ACK_TIMEOUT_MS).emit('delete_my_messages', (err, response) => {
+            if (!err && response && response.success) {
+                chatContainer.querySelectorAll('.message-group.sent').forEach((el) => el.remove());
+                resetGroupTracking();
+                addSystemMessage(`Kendi mesajlarınız silindi (${response.deleted}).`);
+            } else {
+                showToast(response?.error || 'Mesajlar silinemedi.');
+            }
+        });
+        return;
+    }
+
+    if (cmd === '/deleteall') {
+        socket.timeout(ACK_TIMEOUT_MS).emit('request_delete_all', (err, response) => {
+            if (!err && response && response.success) {
+                if (!response.immediate) {
+                    addSystemMessage('Tüm geçmişi silme talebi karşı tarafa gönderildi...');
+                }
+            } else {
+                showToast(response?.error || 'Silme talebi gönderilemedi.');
+            }
+        });
+        return;
+    }
+
+    if (cmd === '/quit') {
+        socket.emit('quit_room');
+        leaveClientSession('Odadan ayrıldınız.');
+    }
+}
+
+async function sendMessage() {
+    if (isSending || !isJoined) return;
+    const rawText = messageInput.value.trim();
+    if (!rawText) return;
+
+    stopTypingSignal();
+
+    if (rawText === '/delete' || rawText === '/deletelast' || rawText === '/deleteall' || rawText === '/quit') {
+        messageInput.value = '';
+        autoResizeTextarea();
+        messageInput.focus();
+        executeCommand(rawText);
+        return;
+    }
+
+    if (!CryptoService.isE2EEReady()) {
+        showToast('Şifreleme anahtarı hazır değil.');
+        return;
+    }
+
+    isSending = true;
+    sendMessageBtn.disabled = true;
+
+    try {
+        const finalText = processEmojiShortcuts(rawText);
+        const encryptedPayload = await CryptoService.encryptMessage(finalText);
+        const payloadStr = JSON.stringify(encryptedPayload);
+
+        socket.timeout(ACK_TIMEOUT_MS).emit('send_message', payloadStr, (err, response) => {
+            isSending = false;
+            sendMessageBtn.disabled = !isJoined;
+
+            if (err) {
+                showToast('Mesaj zaman aşımına uğradı. Lütfen tekrar deneyin.');
+                return;
+            }
+            if (response && response.success) {
+                messageInput.value = '';
+                autoResizeTextarea();
+                appendMessage(finalText, 'sent', response.timestamp, myNickname, response.id);
+                messageInput.focus();
+            } else {
+                showToast(response?.error || 'Mesaj gönderilemedi.');
+            }
+        });
+    } catch (err) {
+        isSending = false;
+        sendMessageBtn.disabled = !isJoined;
+        console.error('Encryption failed:', err);
+        showToast('Mesaj şifrelenemedi.');
+    }
+}
+
+function stopTypingSignal() {
+    clearTimeout(typingTimeout);
+    if (isCurrentlyTyping && socket.connected && isJoined) {
+        isCurrentlyTyping = false;
+        socket.emit('typing', { isTyping: false });
+    }
+}
+
+// ==========================================================================
+// Composer Controls (Actions Menu, Emoji Picker, Mute, Secret Helpers)
+// ==========================================================================
+
+COMMON_EMOJIS.forEach((emoji) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'emoji-cell';
+    btn.textContent = emoji;
+    btn.setAttribute('aria-label', emoji);
+    btn.addEventListener('click', () => {
+        const pos = messageInput.selectionStart ?? messageInput.value.length;
+        messageInput.value = messageInput.value.slice(0, pos) + emoji + messageInput.value.slice(pos);
+        const nextPos = pos + emoji.length;
+        messageInput.selectionStart = nextPos;
+        messageInput.selectionEnd = nextPos;
+        autoResizeTextarea();
+        messageInput.focus();
+        closePopovers();
+    });
+    emojiGrid.appendChild(btn);
+});
+
+actionsBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const willOpen = actionsMenu.classList.contains('hidden');
+    closePopovers();
+    if (willOpen) {
+        actionsMenu.classList.remove('hidden');
+        actionsBtn.setAttribute('aria-expanded', 'true');
+    }
+});
+
+actionsMenu.querySelectorAll('[data-action]').forEach((item) => {
+    item.addEventListener('click', () => {
+        executeCommand(item.dataset.action);
+    });
+});
+
+emojiBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const willOpen = emojiPopover.classList.contains('hidden');
+    closePopovers();
+    if (willOpen) {
+        emojiPopover.classList.remove('hidden');
+        emojiBtn.setAttribute('aria-expanded', 'true');
+    }
+});
+
+document.addEventListener('click', (e) => {
+    if (!actionsMenu.contains(e.target) && !actionsBtn.contains(e.target) &&
+        !emojiPopover.contains(e.target) && !emojiBtn.contains(e.target)) {
+        closePopovers();
+    }
+});
+
+document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+        closePopovers();
+        shutdownModal.classList.add('hidden');
+        if (!deleteAllModal.classList.contains('hidden')) {
+            rejectPendingDeleteAll();
+        }
+    }
+});
+
+muteBtn.addEventListener('click', () => {
+    notificationManager.audioAlertsEnabled = !notificationManager.audioAlertsEnabled;
+    const muted = !notificationManager.audioAlertsEnabled;
+    muteBtn.classList.toggle('is-muted', muted);
+    muteIconOn.classList.toggle('hidden', muted);
+    muteIconOff.classList.toggle('hidden', !muted);
+    muteBtn.title = muted ? 'Bildirim sesleri kapalı — açmak için tıklayın' : 'Bildirim sesleri açık — susturmak için tıklayın';
+});
+
+generateSecretBtn.addEventListener('click', () => {
+    try {
+        roomSecretInput.value = CryptoService.generatePassphrase();
+        roomSecretInput.type = 'text';
+        roomSecretInput.focus();
+        roomSecretInput.select();
+    } catch {
+        showToast('Rastgele parola üretilemedi.');
+    }
+});
+
+toggleSecretBtn.addEventListener('click', () => {
+    roomSecretInput.type = roomSecretInput.type === 'password' ? 'text' : 'password';
+    roomSecretInput.focus();
+});
+
+messageInput.addEventListener('input', () => {
+    autoResizeTextarea();
+    if (!isJoined || !socket.connected) return;
+    if (!isCurrentlyTyping) {
+        isCurrentlyTyping = true;
+        socket.emit('typing', { isTyping: true });
+    }
+    clearTimeout(typingTimeout);
+    typingTimeout = setTimeout(stopTypingSignal, 1800);
+});
 
 messageInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -825,227 +1099,187 @@ messageInput.addEventListener('keydown', (e) => {
 
 sendMessageBtn.addEventListener('click', sendMessage);
 
-async function sendMessage() {
-    const text = messageInput.value.trim();
-    if (!text) return;
+// ==========================================================================
+// Login / Join Flow (Zero-Knowledge PBKDF2 + HKDF with Stale-Salt Retry)
+// ==========================================================================
 
-    messageInput.value = '';
-    messageInput.focus();
-
-    // --- Command handling ---
-
-    // /delete — delete all your own messages
-    if (text === '/delete') {
-        socket.emit('delete_my_messages', (response) => {
-            if (response && response.success) {
-                // Remove your messages from DOM
-                const myMsgs = chatContainer.querySelectorAll('.message-wrapper.sent');
-                myMsgs.forEach(el => el.remove());
-                
-                // Clear storage (Issue #5: sessionStorage)
-                if (useMemoryStorage) {
-                    memoryCache[STORAGE_KEY] = [];
-                } else {
-                    storage.removeItem(STORAGE_KEY);
-                }
-                
-                addSystemMessage(`🗑️ Your messages have been deleted (${response.deleted} messages).`);
-            } else {
-                showToast(response?.error || 'Failed to delete messages.');
-            }
-        });
-        return;
-    }
-
-    // /deleteall — send approval request to the other user
-    if (text === '/deleteall') {
-        socket.emit('request_delete_all');
-        addSystemMessage('⏳ Delete all request sent to the other user. Waiting for approval...');
-        return;
-    }
-
-    // /deletelast — delete the last message you sent
-    if (text === '/deletelast') {
-        socket.emit('delete_last_message', (response) => {
-            if (response && response.success) {
-                // Remove last sent message from DOM
-                const myMsgs = chatContainer.querySelectorAll('.message-wrapper.sent');
-                if (myMsgs.length > 0) {
-                    myMsgs[myMsgs.length - 1].remove();
-                }
-                addSystemMessage('🗑️ Your last message has been deleted.');
-            } else {
-                showToast(response?.error || 'No messages to delete.');
-            }
-        });
-        return;
-    }
-
-    // /quit — leave the chat room
-    if (text === '/quit') {
-        socket.emit('quit_room');
-        isJoined = false;
-        mySocketId = null;
-        loginOverlay.classList.remove('hidden');
-        messageInput.disabled = true;
-        sendMessageBtn.disabled = true;
-        chatContainer.innerHTML = '';
-        
-        // Clear storage (Issue #5: sessionStorage)
-        if (useMemoryStorage) {
-            memoryCache[STORAGE_KEY] = [];
-        } else {
-            storage.removeItem(STORAGE_KEY);
+function ensureSocketConnected() {
+    return new Promise((resolve, reject) => {
+        if (socket.connected) {
+            resolve();
+            return;
         }
-        
-        updateStatus('disconnected');
-        addSystemMessage('👋 You left the room.');
-        return;
-    }
+        const timer = setTimeout(() => {
+            socket.off('connect', onConnect);
+            socket.off('connect_error', onError);
+            reject(new Error('Sunucu bağlantısı zaman aşımına uğradı.'));
+        }, ACK_TIMEOUT_MS);
 
-    // --- Normal message sending ---
-    if (!CryptoService.isE2EEReady()) {
-        showToast("Encryption key is not ready.");
-        return;
-    }
-
-    try {
-        const finalText = processEmojiShortcuts(text); // Task #3: convert :shortcut: → emoji
-        const encryptedPayload = await CryptoService.encryptMessage(finalText);
-        const payloadString = JSON.stringify(encryptedPayload);
-
-        socket.emit('send_message', payloadString, (response) => {
-            if (response.success) {
-                appendMessage(finalText, 'sent', null, true, myNickname);
-            } else {
-                showToast("Server error: " + response.error);
-            }
-        });
-    } catch (err) {
-        showToast("Failed to encrypt message!");
-        console.error(err);
-    }
+        const onConnect = () => {
+            clearTimeout(timer);
+            socket.off('connect_error', onError);
+            resolve();
+        };
+        const onError = (err) => {
+            clearTimeout(timer);
+            socket.off('connect', onConnect);
+            reject(err || new Error('Connection failed'));
+        };
+        socket.once('connect', onConnect);
+        socket.once('connect_error', onError);
+        socket.connect();
+    });
 }
 
-loginForm.addEventListener('submit', (e) => {
+function emitWithTimeout(eventName, payload) {
+    return new Promise((resolve, reject) => {
+        socket.timeout(ACK_TIMEOUT_MS).emit(eventName, payload, (err, response) => {
+            if (err) {
+                reject(new Error('Sunucu yanıtı zaman aşımına uğradı.'));
+                return;
+            }
+            resolve(response);
+        });
+    });
+}
+
+async function attemptJoinWithSalt(nickname, effectiveSecret, isInviteJoin, allowSaltRetry = true) {
+    const info = await fetchRoomInfo();
+    if (!info || !info.roomSalt) {
+        throw new Error('Sunucudan oda bilgisi alınamadı.');
+    }
+
+    joinBtn.textContent = 'Anahtar türetiliyor...';
+    const sessionMaterial = await CryptoService.deriveSessionMaterial(effectiveSecret, info.roomSalt);
+
+    joinBtn.textContent = 'Bağlanılıyor...';
+    await ensureSocketConnected();
+
+    const eventName = isInviteJoin ? 'join_room_with_invite' : 'join_room';
+    const payload = isInviteJoin
+        ? { token: pendingInviteToken, nickname, authVerifier: sessionMaterial.authVerifier, roomSalt: info.roomSalt }
+        : { nickname, authVerifier: sessionMaterial.authVerifier, roomSalt: info.roomSalt };
+
+    const response = await emitWithTimeout(eventName, payload);
+
+    if (response && !response.success && response.code === 'STALE_SALT' && allowSaltRetry) {
+        return attemptJoinWithSalt(nickname, effectiveSecret, isInviteJoin, false);
+    }
+
+    return { response, sessionMaterial };
+}
+
+loginForm.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const secret = roomSecretInput.value.trim();
+    if (isJoining || isJoined) return;
 
-    joinBtn.disabled = true;
-    joinBtn.textContent = "Connecting...";
+    if (!CryptoService.isAvailable()) {
+        showToast('Web Crypto API bu bağlamda kullanılamıyor (localhost veya HTTPS gerekli).');
+        return;
+    }
 
-    // Require nickname
     const nickname = nicknameInput.value.trim();
     if (!nickname) {
-        showToast("Please enter a nickname.");
-        joinBtn.disabled = false;
-        joinBtn.textContent = "Join Room";
+        showToast('Lütfen bir görünen ad girin.');
+        nicknameInput.focus();
         return;
     }
 
     const isInviteJoin = Boolean(pendingInviteToken);
-    if (!isInviteJoin && !secret) {
-        showToast('Please enter room secret.');
-        joinBtn.disabled = false;
-        joinBtn.textContent = 'Join Room';
+    const effectiveSecret = (isInviteJoin && pendingInviteSecret)
+        ? pendingInviteSecret
+        : roomSecretInput.value.trim();
+
+    if (!effectiveSecret) {
+        showToast('Lütfen oda parolasını girin.');
+        roomSecretInput.focus();
         return;
     }
 
-    // Connect socket if not already connected
-    if (!socket.connected) {
-        socket.connect();
-    }
+    isJoining = true;
+    joinBtn.disabled = true;
 
-    // Join room once connected
-    const doJoin = () => {
-        if (isInviteJoin) {
-            socket.emit('join_room_with_invite', { token: pendingInviteToken, nickname }, async (response) => {
-                if (response.success) {
-                    isJoined = true;
-                    mySocketId = response.socketId;
-                    myNickname = nickname;
-                    pendingInviteToken = null;
-                    applyLoginMode();
-                    loginOverlay.classList.add('hidden');
-                    joinBtn.disabled = false;
-                    joinBtn.textContent = 'Join Room';
-                    if (copyInviteBtn) copyInviteBtn.style.display = 'block';
-                    document.getElementById('chatContainer').innerHTML = '';
-                    addSystemMessage('🚀 Joined the room using invite link.');
+    try {
+        const { response, sessionMaterial } = await attemptJoinWithSalt(nickname, effectiveSecret, isInviteJoin);
 
-                     await CryptoService.deriveKeyFromPassword(response.secret, mySocketId);
-                     
-                     // Send public key for E2EE handshake (Issue #2)
-                     generateAndSendPublicKey();
-                     
-                     updateStatus('e2ee-ready');
-                     messageInput.disabled = false;
-                     sendMessageBtn.disabled = false;
-                     addSystemMessage('🔐 E2EE active — messages are encrypted.');
-                     
-                     // Issue #6: Initialize emoji support
-                     emojiSupport.init();
-                     
-                     // Issue #8: Request notification permissions
-                     await notificationManager.requestPermissions();
-
-                     await loadHistory(response.messages);
-                } else {
-                    showToast(response.error || 'Failed to join with invite link.');
-                    joinBtn.disabled = false;
-                    joinBtn.textContent = 'Join Room';
-                    if (response?.code === 'INVITE_USED' || response?.code === 'INVITE_EXPIRED' || response?.code === 'INVITE_INVALID_OR_EXPIRED' || response?.code === 'INVITE_INVALID') {
-                        pendingInviteToken = null;
-                        applyLoginMode();
-                    }
-                }
-            });
+        if (!response || !response.success) {
+            showToast(response?.error || 'Odaya katılınamadı.');
+            if (
+                response?.code === 'INVITE_USED' ||
+                response?.code === 'INVITE_EXPIRED' ||
+                response?.code === 'INVITE_INVALID_OR_EXPIRED' ||
+                response?.code === 'INVITE_INVALID' ||
+                response?.code === 'INVALID_INVITE'
+            ) {
+                pendingInviteToken = null;
+                pendingInviteSecret = null;
+            }
+            isJoining = false;
+            await fetchRoomInfo();
             return;
         }
 
-        socket.emit('join_room', { secret, nickname }, async (response) => {
-        if (response.success) {
-            isJoined = true;
-            mySocketId = response.socketId;
-            myNickname = nickname;
-            loginOverlay.classList.add('hidden');
-            joinBtn.disabled = false;
-            joinBtn.textContent = "Join Room";
-            if (copyInviteBtn) copyInviteBtn.style.display = 'block';
-            document.getElementById('chatContainer').innerHTML = '';
-            addSystemMessage("🚀 Joined the room.");
-            
-                    // Derive encryption key from room secret (PBKDF2) with room ID for uniqueness
-                    await CryptoService.deriveKeyFromPassword(secret, mySocketId);
-                    
-                    // Send public key for E2EE handshake (Issue #2)
-                    generateAndSendPublicKey();
-                    
-                    updateStatus('e2ee-ready');
-             messageInput.disabled = false;
-             sendMessageBtn.disabled = false;
-             addSystemMessage("🔐 E2EE active — messages are encrypted.");
-             
-             // Issue #6: Initialize emoji support
-             emojiSupport.init();
-             
-             // Issue #8: Request notification permissions
-             await notificationManager.requestPermissions();
+        CryptoService.activateSession(sessionMaterial);
+        activeRoomSecret = effectiveSecret;
+        isJoined = true;
+        isJoining = false;
+        mySocketId = response.socketId;
+        myNickname = response.nickname || nickname;
+        pendingInviteToken = null;
+        pendingInviteSecret = null;
+        roomSecretInput.value = '';
 
-             // Load message history (server or localStorage)
-             await loadHistory(response.messages);
+        loginOverlay.classList.add('hidden');
+        fingerprintText.textContent = CryptoService.getFingerprint();
+        fingerprintChip.classList.remove('hidden');
+        setComposerEnabled(true);
 
+        chatContainer.replaceChildren();
+        resetGroupTracking();
+        updateRoomStatusFromParticipants(response.participants);
+
+        if (Array.isArray(response.messages) && response.messages.length > 0) {
+            await loadHistory(response.messages);
+        } else if ((response.participants || []).length < 2) {
+            renderEmptyRoomCard();
         } else {
-            showToast(response.error || "Failed to join room.");
-            joinBtn.disabled = false;
-            joinBtn.textContent = "Join Room";
+            addSystemMessage('Uçtan uca şifreli oturum hazır.');
         }
-    });
-    };
 
-    if (socket.connected) {
-        doJoin();
-    } else {
-        socket.once('connect', doJoin);
+        await notificationManager.requestPermissions();
+        messageInput.focus();
+    } catch (err) {
+        console.error('Join failed:', err);
+        isJoining = false;
+        showToast(err.message || 'Odaya bağlanılamadı.');
+        await fetchRoomInfo();
     }
 });
+
+// ==========================================================================
+// Lifecycle & Timers
+// ==========================================================================
+
+window.addEventListener('focus', () => {
+    notificationManager.clearTabNotification();
+    document.querySelectorAll('.message-time[data-ts]').forEach((el) => {
+        el.textContent = formatSmartTime(el.dataset.ts);
+    });
+});
+
+setInterval(() => {
+    document.querySelectorAll('.message-time[data-ts]').forEach((el) => {
+        el.textContent = formatSmartTime(el.dataset.ts);
+    });
+}, 30_000);
+
+window.addEventListener('beforeunload', () => {
+    CryptoService.clearKey();
+    activeRoomSecret = null;
+    if (socket.connected) {
+        socket.disconnect();
+    }
+});
+
+// Initial load
+fetchRoomInfo();

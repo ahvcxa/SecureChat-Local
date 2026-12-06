@@ -1,21 +1,41 @@
 {
   "name": "securechat-local",
-  "version": "1.0.0",
-  "description": "End-to-end encrypted (E2EE) private chat application for two users. PBKDF2 + AES-256-GCM encryption via Web Crypto API.",
+  "version": "2.0.0",
+  "description": "Zero-knowledge, end-to-end encrypted (E2EE) private 2-user chat for Windows and Linux. Runs natively with auto-shutdown and zero background Docker services.",
   "main": "server.js",
+  "engines": {
+    "node": ">=18.18.0"
+  },
   "scripts": {
     "start": "node server.js",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "app": "node scripts/launch.js",
+    "app:lan": "node scripts/launch.js --lan",
+    "lint:syntax": "node --check server.js store.js db.js cleanup.js scripts/launch.js public/crypto.js public/chat.js",
+    "test": "node --test test"
   },
-  "keywords": ["e2ee", "chat", "encryption", "socket.io", "sqlite", "aes-gcm", "pbkdf2", "web-crypto"],
-  "author": "",
+  "keywords": [
+    "e2ee",
+    "chat",
+    "encryption",
+    "zero-knowledge",
+    "socket.io",
+    "aes-gcm",
+    "pbkdf2",
+    "hkdf",
+    "web-crypto"
+  ],
+  "author": "ahvcxa",
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
-    "better-sqlite3": "^12.8.0",
     "dotenv": "^17.3.1",
     "express": "^5.2.1",
-    "node-cron": "^4.2.1",
     "socket.io": "^4.8.3"
+  },
+  "devDependencies": {
+    "socket.io-client": "^4.8.3"
+  },
+  "overrides": {
+    "ws": "^8.23.0"
   }
 }
