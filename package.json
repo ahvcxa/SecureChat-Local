@@ -11,7 +11,7 @@
     "app": "node scripts/launch.js",
     "app:lan": "node scripts/launch.js --lan",
     "lint:syntax": "node --check server.js store.js db.js cleanup.js scripts/launch.js public/crypto.js public/chat.js",
-    "test": "node --test test"
+    "test": "node --test"
   },
   "keywords": [
     "e2ee",
