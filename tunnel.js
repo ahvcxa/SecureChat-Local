@@ -1,6 +1,6 @@
 /**
  * tunnel.js
- * Hardened ephemeral HTTPS tunnel manager for SecureChat Local (Windows, Linux, Android Termux).
+ * Hardened ephemeral HTTPS tunnel manager for SecureChat Local (Windows & Linux).
  *
  * - Zero-account HTTPS URLs (`cloudflared` Quick Tunnel with `localhost.run` SSH fallback).
  * - Tracks both pending and active child processes + download AbortController so `stop()`
@@ -377,11 +377,7 @@ function createTunnelManager(options = {}) {
                 throw new Error('Tunnel startup cancelled.');
             }
             if (!binary) {
-                throw new Error(
-                    process.platform === 'android'
-                        ? 'cloudflared not found on Termux. Install with: pkg install cloudflared'
-                        : 'cloudflared binary is unavailable on this platform.'
-                );
+                throw new Error('cloudflared binary is unavailable on this platform.');
             }
             return spawnTunnelProcess(
                 binary,

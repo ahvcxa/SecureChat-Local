@@ -21,8 +21,6 @@ const entryTunnelText = document.getElementById('entryTunnelText');
 const entryTunnelBtn = document.getElementById('entryTunnelBtn');
 const loginForm = document.getElementById('loginForm');
 const nicknameInput = document.getElementById('nicknameInput');
-const hostPinGroup = document.getElementById('hostPinGroup');
-const hostPinInput = document.getElementById('hostPinInput');
 const joinBtn = document.getElementById('joinBtn');
 
 const statusBadge = document.getElementById('statusBadge');
@@ -90,8 +88,6 @@ let mySocketId = null;
 let myNickname = null;
 let activeRoomSalt = null;
 let pendingInviteToken = null;
-let pendingHostKey = null;
-let activeHostSessionToken = null;
 let latestInviteUrl = null;
 let serverInfo = {
     hasRoom: false,
@@ -101,7 +97,6 @@ let serverInfo = {
     publicUrl: null,
     tunnelProvider: null,
     isHost: false,
-    requiresHostAuth: false,
     canShutdown: false,
     canManageTunnel: false,
     hostToken: null,
@@ -289,13 +284,10 @@ initTheme();
 function parseInviteFromLocation() {
     const params = new URLSearchParams(window.location.search);
     const inviteToken = params.get('invite');
-    const hostKey = params.get('host');
     if (inviteToken) {
         pendingInviteToken = inviteToken;
-    } else if (hostKey) {
-        pendingHostKey = hostKey;
     }
-    if ((inviteToken || hostKey || window.location.hash) && window.history && window.history.replaceState) {
+    if ((inviteToken || window.location.hash) && window.history && window.history.replaceState) {
         window.history.replaceState({}, document.title, window.location.pathname);
     }
 }
@@ -491,13 +483,10 @@ function refreshEntryMode() {
     cryptoWarning.classList.toggle('hidden', cryptoReady);
 
     const hasInvite = Boolean(pendingInviteToken);
-    const hasHostKey = Boolean(pendingHostKey);
     const isFull = serverInfo.userCount >= serverInfo.maxUsers;
-    const needsRemotePin = !hasInvite && !hasHostKey && !serverInfo.hasRoom && Boolean(serverInfo.requiresHostAuth);
+    const remoteWithoutInvite = !hasInvite && !serverInfo.isHost && (serverInfo.hasRoom || Boolean(serverInfo.publicUrl));
 
     let allowSubmit = cryptoReady && !isJoining;
-    hostPinGroup.classList.toggle('hidden', !needsRemotePin);
-    hostPinInput.required = needsRemotePin;
 
     if (hasInvite) {
         loginHeading.textContent = 'Davetle Güvenli Katılım';
@@ -508,19 +497,16 @@ function refreshEntryMode() {
         loginSubtitle.textContent = 'İki kişilik canlı oturum aktif. Katılımcılardan biri ayrıldığında yeni davet oluşturulabilir.';
         if (!isJoining) joinBtn.textContent = 'Oda Dolu';
         allowSubmit = false;
+    } else if (remoteWithoutInvite) {
+        loginHeading.textContent = 'Davet Bağlantısı Gerekli';
+        loginSubtitle.textContent = 'Bu odaya yalnızca oda sahibinin paylaştığı parolasız tek kullanımlık davet bağlantısıyla katılabilirsiniz.';
+        if (!isJoining) joinBtn.textContent = 'Davet Gerekli';
+        allowSubmit = false;
     } else if (serverInfo.hasRoom) {
         loginHeading.textContent = 'Aktif Oda Bulundu';
         loginSubtitle.textContent = 'Mevcut odaya katılmak için oda sahibinin tek kullanımlık davet bağlantısını açın.';
         if (!isJoining) joinBtn.textContent = 'Davet Gerekli';
         allowSubmit = false;
-    } else if (hasHostKey) {
-        loginHeading.textContent = 'Oda Sahibi Girişi';
-        loginSubtitle.textContent = 'Tek-tık sahip bağlantısı algılandı. Görünen adınızı yazıp şifreli odayı başlatın.';
-        if (!isJoining) joinBtn.textContent = 'Şifreli Oda Oluştur';
-    } else if (needsRemotePin) {
-        loginHeading.textContent = 'Sunucu Sahibi Girişi';
-        loginSubtitle.textContent = 'Termux ekranındaki 6 haneli Sahip Kodunu girerek bu tarayıcıdan oda açabilir ve arkadaşınızı parolasız davet edebilirsiniz.';
-        if (!isJoining) joinBtn.textContent = 'Şifreli Oda Oluştur';
     } else {
         loginHeading.textContent = 'Yeni Şifreli Oda Kur';
         loginSubtitle.textContent = 'Parola gerektirmez. Odayı açıp tek kullanımlık davet linkini paylaşın; iki tarayıcı ECDH (P-256) ile doğrudan şifreli bağlanır.';
@@ -528,7 +514,7 @@ function refreshEntryMode() {
     }
 
     joinBtn.disabled = !allowSubmit;
-    shutdownBtn.classList.toggle('hidden', !(serverInfo.canShutdown || activeHostSessionToken));
+    shutdownBtn.classList.toggle('hidden', !serverInfo.canShutdown);
     updateTunnelUI();
 }
 
@@ -818,9 +804,7 @@ function leaveClientSession(systemNotice, options = {}) {
     mySocketId = null;
     myNickname = null;
     activeRoomSalt = null;
-    activeHostSessionToken = null;
     latestInviteUrl = null;
-    hostPinInput.value = '';
     CryptoService.clearKey();
     notificationManager.clearTabNotification();
 
@@ -1034,9 +1018,8 @@ shutdownCancel.addEventListener('click', () => {
 
 shutdownConfirm.addEventListener('click', async () => {
     shutdownModal.classList.add('hidden');
-    const tokenForShutdown = activeHostSessionToken || serverInfo.hostToken;
-    if (!tokenForShutdown) {
-        showToast('Sunucu kapatma yetkisi yalnızca oda sahibinde geçerlidir.');
+    if (!serverInfo.hostToken) {
+        showToast('Sunucu kapatma yetkisi yalnızca sunucunun çalıştığı bilgisayarda geçerlidir.');
         return;
     }
     try {
@@ -1044,9 +1027,9 @@ shutdownConfirm.addEventListener('click', async () => {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
-                'X-Host-Token': tokenForShutdown,
+                'X-Host-Token': serverInfo.hostToken,
             },
-            body: JSON.stringify({ token: tokenForShutdown }),
+            body: JSON.stringify({ token: serverInfo.hostToken }),
         });
         if (!res.ok) {
             const errBody = await res.json().catch(() => null);
@@ -1323,7 +1306,7 @@ function emitWithTimeout(eventName, payload) {
     });
 }
 
-async function attemptEnterRoom(nickname, isInviteJoin, hostPin, allowSaltRetry = true) {
+async function attemptEnterRoom(nickname, isInviteJoin, allowSaltRetry = true) {
     const info = await fetchRoomInfo();
     if (!info || !info.roomSalt) {
         throw new Error('Sunucudan oda bilgisi alınamadı.');
@@ -1338,18 +1321,12 @@ async function attemptEnterRoom(nickname, isInviteJoin, hostPin, allowSaltRetry 
     const eventName = isInviteJoin ? 'join_with_invite' : 'create_room';
     const payload = isInviteJoin
         ? { token: pendingInviteToken, nickname, publicKey, roomSalt: info.roomSalt }
-        : {
-            nickname,
-            publicKey,
-            roomSalt: info.roomSalt,
-            hostPin: hostPin || undefined,
-            hostKey: pendingHostKey || undefined,
-        };
+        : { nickname, publicKey, roomSalt: info.roomSalt };
 
     const response = await emitWithTimeout(eventName, payload);
 
     if (response && !response.success && response.code === 'STALE_SALT' && allowSaltRetry) {
-        return attemptEnterRoom(nickname, isInviteJoin, hostPin, false);
+        return attemptEnterRoom(nickname, isInviteJoin, false);
     }
 
     return response;
@@ -1372,18 +1349,11 @@ loginForm.addEventListener('submit', async (e) => {
     }
 
     const isInviteJoin = Boolean(pendingInviteToken);
-    const hostPin = hostPinInput.value.trim();
-    if (!isInviteJoin && !pendingHostKey && serverInfo.requiresHostAuth && !hostPin) {
-        showToast('Lütfen Termux ekranındaki 6 haneli Sahip Kodunu girin.');
-        hostPinInput.focus();
-        return;
-    }
-
     isJoining = true;
     joinBtn.disabled = true;
 
     try {
-        const response = await attemptEnterRoom(nickname, isInviteJoin, hostPin);
+        const response = await attemptEnterRoom(nickname, isInviteJoin);
 
         if (!response || !response.success) {
             CryptoService.clearKey();
@@ -1396,9 +1366,6 @@ loginForm.addEventListener('submit', async (e) => {
                 response?.code === 'INVALID_INVITE'
             ) {
                 pendingInviteToken = null;
-            }
-            if (response?.code === 'INVALID_HOST_AUTH') {
-                pendingHostKey = null;
             }
             isJoining = false;
             await fetchRoomInfo();
@@ -1420,13 +1387,10 @@ loginForm.addEventListener('submit', async (e) => {
         mySocketId = response.socketId;
         myNickname = response.nickname || nickname;
         activeRoomSalt = response.roomSalt;
-        activeHostSessionToken = response.hostSessionToken || null;
         pendingInviteToken = null;
         latestInviteUrl = null;
-        hostPinInput.value = '';
 
         loginOverlay.classList.add('hidden');
-        shutdownBtn.classList.toggle('hidden', !(serverInfo.canShutdown || response.canShutdown));
         chatContainer.replaceChildren();
         resetGroupTracking();
         updateTunnelUI();

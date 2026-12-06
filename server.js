@@ -41,24 +41,9 @@ const LOOPBACK_HOST_RE = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i;
 
 const RATE_LIMITS = {
     auth: { max: 12, windowMs: 60_000, scope: 'ip' },
-    hostAuth: { max: 5, windowMs: 5 * 60_000, scope: 'ip' },
     invite: { max: 12, windowMs: 60_000, scope: 'ip' },
     message: { max: 40, windowMs: 10_000, scope: 'socket' },
 };
-const MAX_GLOBAL_PIN_FAILURES = 10;
-
-function generateHostPin() {
-    return String(crypto.randomInt(100000, 1000000));
-}
-
-function formatHostPin(pin) {
-    return `${pin.slice(0, 3)}-${pin.slice(3, 6)}`;
-}
-
-function normalizeHostPin(raw) {
-    if (typeof raw !== 'string') return '';
-    return raw.replace(/[\s-]+/g, '').trim();
-}
 
 function hashToken(value) {
     return crypto.createHash('sha256').update(value, 'utf8').digest();
@@ -438,18 +423,9 @@ function createAppServer(options = {}) {
     let pendingDeleteAll = null; // { requesterId, requesterNick, createdAt }
     const inviteTokens = new Map(); // token -> { expiresAt, used, createdBy }
 
-    // Host-only management credentials:
-    // - hostToken: direct localhost / USB forward only
-    // - hostPin (6-digit) & hostAccessKey (256-bit): lets the server owner open
-    //   the app from another phone's browser with zero installation over HTTPS
+    // Host-only management token (strictly direct localhost PC only)
     const hostToken = crypto.randomBytes(24).toString('base64url');
     const hostTokenDigest = hashToken(hostToken);
-    let hostPin = generateHostPin();
-    let hostPinDigest = hashToken(hostPin);
-    let failedPinAttempts = 0;
-    const hostAccessKey = crypto.randomBytes(32).toString('base64url');
-    const hostAccessKeyDigest = hashToken(hostAccessKey);
-    const remoteHostSessions = new Map(); // socketId -> Buffer(sha256(sessionToken))
 
     // Auto-shutdown connection lifecycle tracking
     let activeSocketCount = 0;
@@ -458,53 +434,29 @@ function createAppServer(options = {}) {
     let isShuttingDown = false;
     let shutdownPromise = null;
 
-    function hasMatchingRemoteHostSession(providedToken) {
-        if (typeof providedToken !== 'string' || providedToken.length < 24 || remoteHostSessions.size === 0) {
+    function verifyHostApiRequest(req, res, requireShutdownEnabled = false) {
+        if (!isTrustedLocalRequest(req, requireShutdownEnabled && disableHttpShutdown)) {
+            res.status(403).json({ ok: false, error: 'Host controls are only permitted directly from localhost.' });
             return false;
         }
-        const candidate = hashToken(providedToken);
-        for (const digest of remoteHostSessions.values()) {
-            if (constantTimeDigestEquals(candidate, digest)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    function verifyHostApiRequest(req, res, optionsArg = {}) {
-        const requireShutdownEnabled = Boolean(optionsArg.requireShutdownEnabled);
-        const allowRemoteHostSession = Boolean(optionsArg.allowRemoteHostSession);
-
-        if (requireShutdownEnabled && disableHttpShutdown) {
-            res.status(403).json({ ok: false, error: 'HTTP shutdown is disabled.' });
-            return false;
-        }
-
         const fetchSite = req.get('sec-fetch-site');
         if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
             res.status(403).json({ ok: false, error: 'Cross-site host request rejected.' });
             return false;
         }
-
         let provided = req.get('x-host-token') || req.get('x-shutdown-token') || '';
         if (!provided && req.body && typeof req.body === 'object' && typeof req.body.token === 'string') {
             provided = req.body.token;
         }
-        if (typeof provided !== 'string' || provided.length === 0) {
+        if (
+            typeof provided !== 'string' ||
+            provided.length === 0 ||
+            !constantTimeDigestEquals(hashToken(provided), hostTokenDigest)
+        ) {
             res.status(403).json({ ok: false, error: 'Invalid host token.' });
             return false;
         }
-
-        if (isTrustedLocalRequest(req, false) && constantTimeDigestEquals(hashToken(provided), hostTokenDigest)) {
-            return true;
-        }
-
-        if (allowRemoteHostSession && hasMatchingRemoteHostSession(provided)) {
-            return true;
-        }
-
-        res.status(403).json({ ok: false, error: 'Host controls require valid host authorization.' });
-        return false;
+        return true;
     }
 
     function isLocalSocket(socket) {
@@ -579,7 +531,6 @@ function createAppServer(options = {}) {
         roomActive = false;
         roomSalt = generateRoomSalt();
         inviteTokens.clear();
-        remoteHostSessions.clear();
         pendingDeleteAll = null;
         if (reason) {
             log(`[room] Reset complete (${reason}). Ephemeral data wiped.`);
@@ -658,7 +609,6 @@ function createAppServer(options = {}) {
         const participants = getRoomParticipants();
         const isLocal = isTrustedLocalRequest(req, false);
         const canShutdown = isLocal && !disableHttpShutdown;
-        const requiresHostAuth = !isLocal && allowedPublicHost !== null;
 
         res.json({
             hasRoom: roomActive,
@@ -669,7 +619,6 @@ function createAppServer(options = {}) {
             publicUrl: activePublicUrl,
             tunnelProvider: activeTunnelProvider,
             isHost: isLocal,
-            requiresHostAuth,
             canShutdown,
             canManageTunnel: isLocal && activeTunnelProvider !== 'custom',
             hostToken: isLocal ? hostToken : null,
@@ -678,7 +627,7 @@ function createAppServer(options = {}) {
     });
 
     app.post('/api/tunnel/start', async (req, res) => {
-        if (!verifyHostApiRequest(req, res, { requireShutdownEnabled: false, allowRemoteHostSession: false })) return;
+        if (!verifyHostApiRequest(req, res, false)) return;
         try {
             const info = await startTunnel();
             res.json({ ok: true, publicUrl: info.url, provider: info.provider });
@@ -688,7 +637,7 @@ function createAppServer(options = {}) {
     });
 
     app.post('/api/tunnel/stop', async (req, res) => {
-        if (!verifyHostApiRequest(req, res, { requireShutdownEnabled: false, allowRemoteHostSession: false })) return;
+        if (!verifyHostApiRequest(req, res, false)) return;
         try {
             await stopTunnel();
             res.json({ ok: true, publicUrl: activePublicUrl, provider: activeTunnelProvider });
@@ -698,7 +647,7 @@ function createAppServer(options = {}) {
     });
 
     app.post('/api/shutdown', (req, res) => {
-        if (!verifyHostApiRequest(req, res, { requireShutdownEnabled: true, allowRemoteHostSession: true })) return;
+        if (!verifyHostApiRequest(req, res, true)) return;
         res.json({ ok: true, message: 'Server shutting down cleanly.' });
         setImmediate(() => {
             shutdown('api-shutdown');
@@ -714,9 +663,7 @@ function createAppServer(options = {}) {
         const wasCreator = Boolean(socket.data.isCreator);
         socket.data.joined = false;
         socket.data.isCreator = false;
-        socket.data.isAuthenticatedHost = false;
         socket.data.publicKey = null;
-        remoteHostSessions.delete(socket.id);
         if (voluntary && socket.rooms.has(CHAT_ROOM)) {
             socket.leave(CHAT_ROOM);
         }
@@ -808,60 +755,17 @@ function createAppServer(options = {}) {
                 return;
             }
 
-            const { nickname, publicKey, roomSalt: clientSalt, hostPin: providedPin, hostKey: providedHostKey } = data;
-            let remoteHostAuthenticated = false;
-
-            // When exposed over a public HTTPS tunnel, remote browser hosts must present
-            // either the Termux 6-digit Host PIN or the 256-bit ?host= access key.
+            // Only the local PC host can initialize an empty room when exposed over a public tunnel
             if (allowedPublicHost !== null && !isLocalSocket(socket)) {
-                const normalizedPin = normalizeHostPin(providedPin);
-                const hasKey = typeof providedHostKey === 'string' && providedHostKey.length >= 24;
-                const hasPin = normalizedPin.length > 0;
-
-                if (!hasKey && !hasPin) {
-                    callback({
-                        success: false,
-                        error: 'Oda kurmak için sunucudaki 6 haneli Sahip Kodunu (PIN) veya ?host= bağlantısını kullanın.',
-                        code: 'HOST_AUTH_REQUIRED',
-                    });
-                    return;
-                }
-
-                if (!rateLimiter.consume(getClientRateKey(socket, 'hostAuth'), 'hostAuth')) {
-                    callback({
-                        success: false,
-                        error: 'Çok fazla hatalı sahip kodu denemesi. 5 dakika sonra tekrar deneyin.',
-                        code: 'RATE_LIMITED',
-                    });
-                    return;
-                }
-
-                const keyMatches = hasKey && constantTimeDigestEquals(hashToken(providedHostKey), hostAccessKeyDigest);
-                const pinMatches = hasPin && /^\d{6}$/.test(normalizedPin) &&
-                    constantTimeDigestEquals(hashToken(normalizedPin), hostPinDigest);
-
-                if (!keyMatches && !pinMatches) {
-                    if (hasPin) {
-                        failedPinAttempts++;
-                        if (failedPinAttempts >= MAX_GLOBAL_PIN_FAILURES) {
-                            hostPin = generateHostPin();
-                            hostPinDigest = hashToken(hostPin);
-                            failedPinAttempts = 0;
-                            log(`[security] Çok sayıda hatalı PIN denemesi — yeni Sahip Kodu (PIN): ${formatHostPin(hostPin)}`);
-                        }
-                    }
-                    callback({
-                        success: false,
-                        error: 'Sahip kodu geçersiz. Sunucu ekranındaki güncel kodu kontrol edin.',
-                        code: 'INVALID_HOST_AUTH',
-                    });
-                    return;
-                }
-
-                failedPinAttempts = 0;
-                remoteHostAuthenticated = true;
+                callback({
+                    success: false,
+                    error: 'Yeni oda yalnızca sunucunun çalıştığı bilgisayardan oluşturulabilir. Katılmak için davet bağlantısı kullanın.',
+                    code: 'HOST_ONLY_CREATE',
+                });
+                return;
             }
 
+            const { nickname, publicKey, roomSalt: clientSalt } = data;
             if (clientSalt !== undefined && clientSalt !== roomSalt) {
                 callback({
                     success: false,
@@ -896,19 +800,12 @@ function createAppServer(options = {}) {
             socket.data.nickname = userNick;
             socket.data.publicKey = publicKey;
             socket.data.isCreator = true;
-            socket.data.isAuthenticatedHost = isLocalSocket(socket) || remoteHostAuthenticated;
             socket.data.joined = true;
             socket.join(CHAT_ROOM);
 
-            let hostSessionToken = null;
-            if (remoteHostAuthenticated) {
-                hostSessionToken = crypto.randomBytes(24).toString('base64url');
-                remoteHostSessions.set(socket.id, hashToken(hostSessionToken));
-            }
-
             const participants = getRoomParticipants();
             broadcastRoomStatus();
-            log(`[room] ECDH room created by ${userNick} (${socket.id}${remoteHostAuthenticated ? ', remote host' : ''}).`);
+            log(`[room] ECDH room created by ${userNick} (${socket.id}).`);
 
             callback({
                 success: true,
@@ -918,8 +815,6 @@ function createAppServer(options = {}) {
                 roomSalt,
                 participants,
                 publicUrl: activePublicUrl,
-                hostSessionToken,
-                canShutdown: (isLocalSocket(socket) || remoteHostAuthenticated) && !disableHttpShutdown,
             });
         });
 
@@ -946,7 +841,7 @@ function createAppServer(options = {}) {
                 callback({ success: false, error: 'Join the room first.', code: 'NOT_IN_ROOM' });
                 return;
             }
-            if (!socket.data.isCreator || (allowedPublicHost !== null && !isLocalSocket(socket) && !socket.data.isAuthenticatedHost)) {
+            if (!socket.data.isCreator || (allowedPublicHost !== null && !isLocalSocket(socket))) {
                 callback({ success: false, error: 'Only the room host can create invite links.', code: 'HOST_ONLY_INVITE' });
                 return;
             }
@@ -1270,14 +1165,7 @@ function createAppServer(options = {}) {
                 server.off('error', onError);
                 const address = server.address();
                 boundPort = typeof address === 'object' && address ? address.port : port;
-                resolve({
-                    host,
-                    port: boundPort,
-                    hostToken,
-                    shutdownToken: hostToken,
-                    hostPin: formatHostPin(hostPin),
-                    hostAccessKey,
-                });
+                resolve({ host, port: boundPort, hostToken, shutdownToken: hostToken });
             };
             server.once('error', onError);
             server.once('listening', onListening);
@@ -1365,8 +1253,6 @@ function createAppServer(options = {}) {
                 tunnelProvider: activeTunnelProvider,
                 hostToken,
                 shutdownToken: hostToken,
-                hostPin: formatHostPin(hostPin),
-                hostAccessKey,
             };
         },
     };
@@ -1397,10 +1283,7 @@ if (require.main === module) {
         if (startTunnelOnBoot && !instance.getState().publicUrl) {
             try {
                 const tunnelInfo = await instance.startTunnel();
-                const st = instance.getState();
                 console.log(`Public HTTPS tunnel (${tunnelInfo.provider}): ${tunnelInfo.url}`);
-                console.log(`Host PIN: ${st.hostPin}`);
-                console.log(`Host URL: ${tunnelInfo.url}/?host=${st.hostAccessKey}`);
             } catch (err) {
                 console.error(`Failed to start tunnel: ${err.message}`);
             }

@@ -2,28 +2,10 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const http = require('node:http');
 const { io: createClient } = require('socket.io-client');
 const { createAppServer } = require('../server.js');
 const { readPortArg, startWithPortFallback } = require('../scripts/launch.js');
 const CryptoService = require('../public/crypto.js');
-
-function rawHttpRequest(port, { method = 'GET', path = '/', headers = {}, body = null }) {
-    return new Promise((resolve, reject) => {
-        const req = http.request({ hostname: '127.0.0.1', port, method, path, headers }, (res) => {
-            let data = '';
-            res.on('data', (chunk) => { data += chunk; });
-            res.on('end', () => {
-                let json = null;
-                try { json = JSON.parse(data); } catch { /* non-json */ }
-                resolve({ status: res.statusCode, headers: res.headers, text: data, json });
-            });
-        });
-        req.on('error', reject);
-        if (body !== null) req.write(body);
-        req.end();
-    });
-}
 
 function emitAck(socket, event, ...args) {
     return new Promise((resolve) => {
@@ -264,14 +246,14 @@ test('security: dynamic tunnel host whitelisting, host-only controls, CSWSH bloc
             'X-Forwarded-For': '198.51.100.42',
         });
         const idRemote = await CryptoService.createEcdhIdentity();
-        // Remote visitor WITHOUT Host PIN or ?host= key CANNOT squat an empty room over a public tunnel
+        // Remote visitor CANNOT create or squat an empty room over a public tunnel (PC host only)
         const squatRes = await emitAck(remoteSock, 'create_room', {
             nickname: 'Bot',
             publicKey: idRemote.publicKeyBase64Url,
             roomSalt: appServer.getState().roomSalt,
         });
         assert.equal(squatRes.success, false);
-        assert.equal(squatRes.code, 'HOST_AUTH_REQUIRED');
+        assert.equal(squatRes.code, 'HOST_ONLY_CREATE');
         remoteSock.disconnect();
 
         // 3. Unlisted Host header (DNS rebinding) and cross-origin WS rejected
@@ -335,164 +317,6 @@ test('security: dynamic tunnel host whitelisting, host-only controls, CSWSH bloc
 
     // Tunnel MUST be unconditionally stopped on server shutdown
     assert.equal(tunnelStopped, true);
-});
-
-test('integration: headless Termux server hosted remotely from Phone B browser (Host PIN & ?host= key) inviting Phone C', async () => {
-    let tunnelStopped = false;
-    const mockTunnelManager = {
-        async start() {
-            return {
-                url: 'https://termux-host.trycloudflare.com',
-                host: 'termux-host.trycloudflare.com',
-                provider: 'cloudflared',
-            };
-        },
-        async stop() {
-            tunnelStopped = true;
-        },
-        getStatus() {
-            return { active: !tunnelStopped, url: 'https://termux-host.trycloudflare.com' };
-        },
-    };
-
-    const appServer = createAppServer({
-        host: '127.0.0.1',
-        port: 0,
-        autoShutdown: false,
-        quiet: true,
-        tunnelManager: mockTunnelManager,
-    });
-    const { port, hostPin, hostAccessKey } = await appServer.start();
-    await appServer.startTunnel();
-    const baseUrl = `http://127.0.0.1:${port}`;
-
-    let phoneB;
-    let phoneC;
-
-    try {
-        // 1. Remote browser room-info (with real tunnel Host header) indicates requiresHostAuth: true
-        const infoRes = await rawHttpRequest(port, {
-            method: 'GET',
-            path: '/api/room-info',
-            headers: {
-                Host: 'termux-host.trycloudflare.com',
-                'CF-Connecting-IP': '198.51.100.5',
-            },
-        });
-        assert.equal(infoRes.status, 200);
-        const info = infoRes.json;
-        assert.equal(info.requiresHostAuth, true);
-        assert.equal(info.hostToken, null);
-        assert.equal(info.isHost, false);
-
-        const idB = await CryptoService.createEcdhIdentity();
-        const idC = await CryptoService.createEcdhIdentity();
-
-        phoneB = await connectSocket(baseUrl, {
-            Host: 'termux-host.trycloudflare.com',
-            Origin: 'https://termux-host.trycloudflare.com',
-            'CF-Connecting-IP': '198.51.100.5',
-        });
-
-        // 2. Wrong 6-digit PIN is rejected
-        const wrongPin = await emitAck(phoneB, 'create_room', {
-            nickname: 'Deniz',
-            publicKey: idB.publicKeyBase64Url,
-            roomSalt: info.roomSalt,
-            hostPin: '000-000',
-        });
-        assert.equal(wrongPin.success, false);
-        assert.equal(wrongPin.code, 'INVALID_HOST_AUTH');
-
-        // 3. Valid Termux 6-digit Host PIN authenticates Phone B as room host
-        const created = await emitAck(phoneB, 'create_room', {
-            nickname: 'Deniz',
-            publicKey: idB.publicKeyBase64Url,
-            roomSalt: info.roomSalt,
-            hostPin,
-        });
-        assert.equal(created.success, true);
-        assert.equal(created.canShutdown, true);
-        assert.ok(created.hostSessionToken);
-
-        // 4. Phone B mints passwordless invite for Phone C
-        const inv = await emitAck(phoneB, 'create_invite');
-        assert.equal(inv.success, true);
-        assert.equal(inv.publicUrl, 'https://termux-host.trycloudflare.com');
-
-        phoneC = await connectSocket(baseUrl, {
-            Host: 'termux-host.trycloudflare.com',
-            Origin: 'https://termux-host.trycloudflare.com',
-            'CF-Connecting-IP': '203.0.113.9',
-        });
-        const hostJoinedEvt = waitForEvent(phoneB, 'user_joined');
-        const joinedC = await emitAck(phoneC, 'join_with_invite', {
-            token: inv.token,
-            nickname: 'Ege',
-            publicKey: idC.publicKeyBase64Url,
-            roomSalt: created.roomSalt,
-        });
-        assert.equal(joinedC.success, true);
-
-        const evtB = await hostJoinedEvt;
-        const sessB = await CryptoService.deriveSharedSession(idB, evtB.publicKey, created.roomSalt);
-        const sessC = await CryptoService.deriveSharedSession(idC, joinedC.peer.publicKey, joinedC.roomSalt);
-        assert.equal(sessB.fingerprint, sessC.fingerprint);
-
-        // Bidirectional live ECDH messaging between Phone B and Phone C
-        const recvC = waitForEvent(phoneC, 'receive_message');
-        const enc = await CryptoService.encryptMessage('Termux sunucudan kurulumsuz sohbet!', sessB);
-        assert.equal((await emitAck(phoneB, 'send_message', JSON.stringify(enc))).success, true);
-        assert.equal(await CryptoService.decryptMessage((await recvC).payload, null, sessC), 'Termux sunucudan kurulumsuz sohbet!');
-
-        // 5. Phone C cannot shut down the Termux server
-        const badShut = await rawHttpRequest(port, {
-            method: 'POST',
-            path: '/api/shutdown',
-            headers: {
-                Host: 'termux-host.trycloudflare.com',
-                Origin: 'https://termux-host.trycloudflare.com',
-                'CF-Connecting-IP': '203.0.113.9',
-                'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({ token: 'forged-guest-token' }),
-        });
-        assert.equal(badShut.status, 403);
-
-        // 6. Phone B leaves, then re-authenticates via one-tap ?host=<hostAccessKey>
-        phoneB.emit('quit_room');
-        await new Promise((r) => setTimeout(r, 60));
-
-        const createdWithKey = await emitAck(phoneB, 'create_room', {
-            nickname: 'Deniz',
-            publicKey: idB.publicKeyBase64Url,
-            roomSalt: appServer.getState().roomSalt,
-            hostKey: hostAccessKey,
-        });
-        assert.equal(createdWithKey.success, true);
-
-        // 7. Authenticated remote host Phone B CAN shut down the Termux server & tunnel cleanly
-        const okShut = await rawHttpRequest(port, {
-            method: 'POST',
-            path: '/api/shutdown',
-            headers: {
-                Host: 'termux-host.trycloudflare.com',
-                Origin: 'https://termux-host.trycloudflare.com',
-                'CF-Connecting-IP': '198.51.100.5',
-                'Content-Type': 'application/json',
-                'X-Host-Token': createdWithKey.hostSessionToken,
-            },
-            body: JSON.stringify({ token: createdWithKey.hostSessionToken }),
-        });
-        assert.equal(okShut.status, 200);
-        await new Promise((r) => setTimeout(r, 120));
-        assert.equal(tunnelStopped, true);
-        assert.equal(appServer.server.listening, false);
-    } finally {
-        if (phoneB) phoneB.disconnect();
-        if (phoneC) phoneC.disconnect();
-        await appServer.shutdown('remote-host-test-cleanup');
-    }
 });
 
 test('integration: auto-shutdown fires cleanly after last browser socket disconnects', async () => {

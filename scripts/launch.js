@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * scripts/launch.js
- * Cross-platform (Windows, Linux, Android Termux) zero-Docker launcher for SecureChat Local.
+ * Cross-platform (Windows & Linux) zero-Docker launcher for SecureChat Local.
  *
  * - Picks an available port automatically if the preferred port is busy (leaking zero timers).
  * - Optionally opens an ephemeral HTTPS tunnel (`--tunnel`, or toggled from UI) so friends
@@ -178,15 +178,11 @@ if (require.main === module) {
                 }
             }
 
-            const state = appInstance.getState();
             console.log('');
             console.log('  SecureChat Local');
             console.log(`  Yerel Adres    : ${url}`);
             if (publicUrl) {
-                console.log(`  Uzak HTTPS     : ${publicUrl}`);
-                console.log(`  Sahip Kodu     : ${state.hostPin}  (Başka telefondan tarayıcıyla oda açmak için)`);
-                console.log(`  Tek-Tık Sahip  : ${publicUrl}/?host=${state.hostAccessKey}`);
-                console.log('  Arkadaş Daveti : Odayı açtıktan sonra içerideki "Davet Bağlantısını Kopyala" linkini gönderin.');
+                console.log(`  Uzak HTTPS     : ${publicUrl} (telefondan / her yerden erişilebilir)`);
             }
             if (host === '0.0.0.0') {
                 const lanIp = getLanIPv4();
