@@ -2,88 +2,90 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const crypto = require('node:crypto');
 const CryptoService = require('../public/crypto.js');
 
-test('crypto: two independent peers derive identical keys, verifiers, and server-blind SAS fingerprints', async () => {
-    const salt = 'room-salt-shared-123456';
-    const password = 'correct-horse-battery-staple';
+test('crypto (ECDH P-256): two independent peers derive directional AES-256-GCM keys and identical 64-bit SAS', async () => {
+    const roomSalt = 'room-salt-ecdh-test-001';
+    const idA = await CryptoService.createEcdhIdentity();
+    const idB = await CryptoService.createEcdhIdentity();
 
-    const peerA = await CryptoService.deriveSessionMaterial(password, salt, { iterations: 10_000 });
-    const peerB = await CryptoService.deriveSessionMaterial(password, salt, { iterations: 10_000 });
+    assert.notEqual(idA.publicKeyBase64Url, idB.publicKeyBase64Url);
 
-    assert.equal(peerA.authVerifier, peerB.authVerifier);
-    assert.equal(peerA.fingerprint, peerB.fingerprint);
-    assert.match(peerA.fingerprint, /^[0-9A-F]{4} · [0-9A-F]{4}$/);
-    assert.notEqual(peerA.authVerifier, password);
+    const sessionA = await CryptoService.deriveSharedSession(idA, idB.publicKeyBase64Url, roomSalt);
+    const sessionB = await CryptoService.deriveSharedSession(idB, idA.publicKeyBase64Url, roomSalt);
 
-    // Verify SAS is NOT trivially computable from public (salt, authVerifier) alone
-    const naiveHash = crypto.createHash('sha256').update(`sas:${salt}:${peerA.authVerifier}`).digest('hex').slice(0, 8).toUpperCase();
-    assert.notEqual(peerA.fingerprint, `${naiveHash.slice(0, 4)} · ${naiveHash.slice(4, 8)}`);
+    assert.equal(sessionA.fingerprint, sessionB.fingerprint);
+    assert.match(sessionA.fingerprint, /^[0-9A-F]{4} · [0-9A-F]{4} · [0-9A-F]{4} · [0-9A-F]{4}$/);
+    assert.equal(sessionA.transcript, sessionB.transcript);
 
-    const encrypted = await CryptoService.encryptMessage('Merhaba güvenli sohbet 🔐', peerA);
-    assert.equal(encrypted.v, 1);
+    const enc1 = await CryptoService.encryptMessage('Parolasız ECDH canlı mesaj 🔐', sessionA);
+    const enc2 = await CryptoService.encryptMessage('JSON payload test', sessionA);
+    const enc3 = await CryptoService.encryptMessage('Legacy 2-arg test', sessionA);
+    assert.equal(enc1.v, 2);
 
-    const plainFromObj = await CryptoService.decryptMessage(encrypted, null, peerB);
-    const plainFromJson = await CryptoService.decryptMessage(JSON.stringify(encrypted), null, peerB);
-    const plainFromLegacy = await CryptoService.decryptMessage(encrypted.ciphertext, encrypted.iv, peerB);
+    assert.equal(await CryptoService.decryptMessage(enc1, null, sessionB), 'Parolasız ECDH canlı mesaj 🔐');
+    assert.equal(await CryptoService.decryptMessage(JSON.stringify(enc2), null, sessionB), 'JSON payload test');
+    assert.equal(await CryptoService.decryptMessage(enc3.ciphertext, enc3.iv, sessionB), 'Legacy 2-arg test');
 
-    assert.equal(plainFromObj, 'Merhaba güvenli sohbet 🔐');
-    assert.equal(plainFromJson, 'Merhaba güvenli sohbet 🔐');
-    assert.equal(plainFromLegacy, 'Merhaba güvenli sohbet 🔐');
+    // Reflection attack: Alice's ciphertext reflected back to Alice MUST fail (directional rxKey != txKey)
+    await assert.rejects(() => CryptoService.decryptMessage(enc1, null, sessionA));
+
+    // Replay attack: replaying an already-decrypted IV MUST fail
+    await assert.rejects(() => CryptoService.decryptMessage(enc1, null, sessionB), /Replayed message/);
 });
 
-test('crypto: wrong password, mismatched roomSalt AAD, or invalid IV length fails decryption', async () => {
-    const peerA = await CryptoService.deriveSessionMaterial('secret-one', 'salt-1', { iterations: 10_000 });
-    const wrongPass = await CryptoService.deriveSessionMaterial('secret-two', 'salt-1', { iterations: 10_000 });
-    const wrongSalt = await CryptoService.deriveSessionMaterial('secret-one', 'salt-2', { iterations: 10_000 });
+test('crypto (ECDH P-256): MITM substitution produces mismatched 64-bit SAS fingerprints and breaks decryption', async () => {
+    const roomSalt = 'room-salt-mitm-check';
+    const idA = await CryptoService.createEcdhIdentity();
+    const idB = await CryptoService.createEcdhIdentity();
+    const idMitm = await CryptoService.createEcdhIdentity();
 
-    assert.notEqual(peerA.authVerifier, wrongPass.authVerifier);
-    assert.notEqual(peerA.authVerifier, wrongSalt.authVerifier);
-    assert.notEqual(peerA.fingerprint, wrongPass.fingerprint);
+    const sessionAWithMitm = await CryptoService.deriveSharedSession(idA, idMitm.publicKeyBase64Url, roomSalt);
+    const sessionBWithMitm = await CryptoService.deriveSharedSession(idB, idMitm.publicKeyBase64Url, roomSalt);
 
-    const encrypted = await CryptoService.encryptMessage('Top secret', peerA);
-    await assert.rejects(() => CryptoService.decryptMessage(encrypted, null, wrongPass));
-    await assert.rejects(() => CryptoService.decryptMessage(encrypted, null, wrongSalt));
+    assert.notEqual(sessionAWithMitm.fingerprint, sessionBWithMitm.fingerprint);
 
-    // AAD mismatch with same key must also reject
-    await assert.rejects(() =>
-        CryptoService.decryptMessage(encrypted, null, { aesKey: peerA.aesKey, roomSalt: 'tampered-salt' })
-    );
+    const encrypted = await CryptoService.encryptMessage('Sensitive message', sessionAWithMitm);
+    await assert.rejects(() => CryptoService.decryptMessage(encrypted, null, sessionBWithMitm));
 
-    // Invalid IV length (not 12 bytes) must reject
+    const honestA = await CryptoService.deriveSharedSession(idA, idB.publicKeyBase64Url, roomSalt);
+    const tamperedSaltB = await CryptoService.deriveSharedSession(idB, idA.publicKeyBase64Url, 'other-salt');
+    const honestEnc = await CryptoService.encryptMessage('Bound to salt', honestA);
+    await assert.rejects(() => CryptoService.decryptMessage(honestEnc, null, tamperedSaltB));
+});
+
+test('crypto (ECDH P-256): rejects malformed peer public keys and invalid IV lengths', async () => {
+    const idA = await CryptoService.createEcdhIdentity();
+    await assert.rejects(() => CryptoService.deriveSharedSession(idA, 'not-a-valid-key', 'salt-1'));
+
+    const idB = await CryptoService.createEcdhIdentity();
+    const sessionA = await CryptoService.deriveSharedSession(idA, idB.publicKeyBase64Url, 'salt-1');
+    const sessionB = await CryptoService.deriveSharedSession(idB, idA.publicKeyBase64Url, 'salt-1');
+    const enc = await CryptoService.encryptMessage('check iv', sessionA);
+
     await assert.rejects(
-        () => CryptoService.decryptMessage({ ciphertext: encrypted.ciphertext, iv: Buffer.from('short').toString('base64') }, null, peerA),
+        () => CryptoService.decryptMessage({ ciphertext: enc.ciphertext, iv: Buffer.from('short').toString('base64') }, null, sessionB),
         /12 bytes/
     );
 });
 
-test('crypto: handles large payloads (>90KB) without String.fromCharCode stack overflow', async () => {
-    const session = await CryptoService.deriveSessionMaterial('large-payload-key', 'salt-large', { iterations: 10_000 });
-    const hugeText = 'A'.repeat(95_000) + '🌟';
+test('crypto (ECDH P-256): handles >90KB payloads without stack overflow and clears state cleanly', async () => {
+    const pubA = await CryptoService.initLocalIdentity();
+    const idB = await CryptoService.createEcdhIdentity();
+    const sessionA = await CryptoService.completePeerHandshake(idB.publicKeyBase64Url, 'salt-large');
+    const sessionB = await CryptoService.deriveSharedSession(idB, pubA, 'salt-large');
 
-    const encrypted = await CryptoService.encryptMessage(hugeText, session);
-    const decrypted = await CryptoService.decryptMessage(encrypted, null, session);
-    assert.equal(decrypted, hugeText);
-});
-
-test('crypto: passphrase generator respects custom lengths, base64url round-trip, and clearKey hygiene', async () => {
-    const pass12 = CryptoService.generatePassphrase();
-    assert.match(pass12, /^[A-Za-z0-9]{4}-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}$/);
-
-    const pass16 = CryptoService.generatePassphrase(16);
-    assert.match(pass16, /^[A-Za-z0-9]{4}-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}$/);
-
-    const original = 'parola-ğüşiöç-🔑-2026';
-    const encoded = CryptoService.utf8ToBase64Url(original);
-    assert.equal(CryptoService.base64UrlToUtf8(encoded), original);
-
-    const mat = await CryptoService.deriveSessionMaterial('temp-secret', 'salt-clear', { iterations: 10_000 });
-    CryptoService.activateSession(mat);
     assert.equal(CryptoService.isE2EEReady(), true);
-    assert.ok(CryptoService.getFingerprint());
+    assert.equal(CryptoService.getFingerprint(), sessionB.fingerprint);
+    assert.equal(sessionA.fingerprint, sessionB.fingerprint);
+
+    const hugeText = 'U'.repeat(95_000) + '☢️';
+    const encrypted = await CryptoService.encryptMessage(hugeText);
+    const decrypted = await CryptoService.decryptMessage(encrypted, null, sessionB);
+    assert.equal(decrypted, hugeText);
 
     CryptoService.clearKey();
     assert.equal(CryptoService.isE2EEReady(), false);
     assert.equal(CryptoService.getFingerprint(), null);
+    assert.equal(CryptoService.getLocalPublicKey(), null);
 });

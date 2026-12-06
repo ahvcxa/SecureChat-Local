@@ -1,37 +1,29 @@
 /**
  * public/crypto.js
- * Zero-Knowledge End-to-End Encryption (E2EE) using Web Crypto API.
+ * Ephemeral Browser-to-Browser ECDH (P-256) + Directional AES-256-GCM E2EE (v5).
  *
- * Protocol (v4):
- * 1. Client fetches per-room random `roomSalt` from server.
- * 2. PBKDF2-SHA-256 (210,000 iterations) stretches (roomPassword, roomSalt) into
- *    a 256-bit master secret.
- * 3. HKDF-SHA-256 derives three domain-separated outputs from master secret:
- *    - `authVerifier` (base64url): sent to server for constant-time room auth.
- *      The server hashes it again and never sees the plaintext password.
- *    - `encryptionKey` (non-extractable AES-256-GCM key): stays strictly in
- *      browser memory; both users with the same password derive identical keys.
- *    - `fingerprint` (4-byte SAS code `XXXX · YYYY`): derived directly from the
- *      master secret so the server/MITM cannot forge or compute it.
- * 4. Every AES-GCM ciphertext binds `roomSalt` as Additional Authenticated Data (AAD),
- *    preventing cross-session ciphertext replay.
+ * Security Properties:
+ * - Passwordless invites: invite URLs contain zero passwords or key material.
+ * - Perfect Forward Secrecy: fresh non-extractable ECDH P-256 keypairs per peer.
+ * - Directional HKDF-SHA-256 subkeys (`myPub->peerPub` for encrypt, `peerPub->myPub`
+ *   for decrypt) eliminate ciphertext reflection attacks; per-session `seenIvs` set
+ *   prevents in-session replay attacks.
+ * - 64-bit SAS verification fingerprint (`XXXX · YYYY · ZZZZ · WWWW`, birthday cost
+ *   >= 2^32) binds both peers' public keys and the shared secret against MITM.
  */
 
 'use strict';
 
 const CryptoService = (() => {
-    const PBKDF2_ITERATIONS = 210_000;
-    const SALT_PREFIX = 'SecureChatLocal_v4:';
-    const AUTH_INFO = 'securechat-auth-verifier-v4';
-    const E2EE_INFO = 'securechat-e2ee-aesgcm-v4';
-    const SAS_INFO = 'securechat-sas-fingerprint-v4';
-    const AAD_PREFIX = 'SecureChatLocal:v4:';
+    const SALT_PREFIX = 'SecureChatLocal_ECDH_v5:';
+    const DIR_INFO_PREFIX = 'securechat-ecdh-dir-aesgcm-v5:';
+    const SAS_INFO_PREFIX = 'securechat-ecdh-sas64-v5:';
+    const AAD_PREFIX = 'SecureChatLocal:v5:';
     const CHUNK_SIZE = 0x2000;
-    const PASS_ALPHABET = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789';
+    const MAX_TRACKED_IVS = 10_000;
 
-    let derivedKey = null;
-    let currentFingerprint = null;
-    let currentAadBytes = null;
+    let localIdentity = null;      // { keyPair, publicKeyBase64Url }
+    let activeSession = null;      // { txKey, rxKey, fingerprint, aadBytes, seenIvs }
 
     function getCrypto() {
         return globalThis.crypto || null;
@@ -77,56 +69,22 @@ const CryptoService = (() => {
     }
 
     function base64UrlToUint8(str) {
+        if (typeof str !== 'string' || str.length === 0) {
+            throw new Error('Invalid base64url input.');
+        }
         const padded = str.replace(/-/g, '+').replace(/_/g, '/');
         const padLen = (4 - (padded.length % 4)) % 4;
         return base64ToUint8(padded + '='.repeat(padLen));
     }
 
-    function utf8ToBase64Url(text) {
-        const encoder = new TextEncoder();
-        return uint8ToBase64Url(encoder.encode(String(text)));
+    function formatSas64(bytes) {
+        const hex = Array.from(bytes.slice(0, 8), (b) => b.toString(16).padStart(2, '0'))
+            .join('')
+            .toUpperCase();
+        return `${hex.slice(0, 4)} · ${hex.slice(4, 8)} · ${hex.slice(8, 12)} · ${hex.slice(12, 16)}`;
     }
 
-    function base64UrlToUtf8(encoded) {
-        const decoder = new TextDecoder();
-        return decoder.decode(base64UrlToUint8(encoded));
-    }
-
-    function encodeAad(roomSalt) {
-        if (!roomSalt) return null;
-        return new TextEncoder().encode(`${AAD_PREFIX}${roomSalt}`);
-    }
-
-    /**
-     * Generates a uniform unbiased passphrase using rejection sampling.
-     */
-    function generatePassphrase(charLength = 12) {
-        const c = getCrypto();
-        if (!c || typeof c.getRandomValues !== 'function') {
-            throw new Error('Secure random generator unavailable.');
-        }
-        const targetLen = Number.isInteger(charLength) && charLength >= 4 ? charLength : 12;
-        const limit = Math.floor(256 / PASS_ALPHABET.length) * PASS_ALPHABET.length;
-        const chars = [];
-        const batch = new Uint8Array(Math.max(32, targetLen * 2));
-
-        while (chars.length < targetLen) {
-            c.getRandomValues(batch);
-            for (let i = 0; i < batch.length && chars.length < targetLen; i++) {
-                if (batch[i] < limit) {
-                    chars.push(PASS_ALPHABET[batch[i] % PASS_ALPHABET.length]);
-                }
-            }
-        }
-
-        const groups = [];
-        for (let i = 0; i < chars.length; i += 4) {
-            groups.push(chars.slice(i, i + 4).join(''));
-        }
-        return groups.join('-');
-    }
-
-    async function deriveSessionMaterial(password, roomSalt, options = {}) {
+    async function createEcdhIdentity() {
         if (!isAvailable()) {
             const err = new Error(
                 'Web Crypto API is unavailable in this browser context. Open SecureChat via localhost or HTTPS.'
@@ -134,114 +92,155 @@ const CryptoService = (() => {
             err.code = 'CRYPTO_UNAVAILABLE';
             throw err;
         }
-        if (typeof password !== 'string' || password.length === 0) {
-            throw new Error('Room password cannot be empty.');
-        }
-        if (typeof roomSalt !== 'string' || roomSalt.length === 0) {
-            throw new Error('Room salt is required for key derivation.');
-        }
 
         const subtle = getCrypto().subtle;
-        const encoder = new TextEncoder();
-        const iterations = Number.isInteger(options.iterations) && options.iterations >= 1000
-            ? options.iterations
-            : PBKDF2_ITERATIONS;
-
-        const passwordKey = await subtle.importKey(
-            'raw',
-            encoder.encode(password),
-            'PBKDF2',
+        const keyPair = await subtle.generateKey(
+            { name: 'ECDH', namedCurve: 'P-256' },
             false,
             ['deriveBits']
         );
 
-        const masterBits = await subtle.deriveBits(
-            {
-                name: 'PBKDF2',
-                salt: encoder.encode(`${SALT_PREFIX}${roomSalt}`),
-                iterations,
-                hash: 'SHA-256',
-            },
-            passwordKey,
+        const rawPubBuffer = await subtle.exportKey('raw', keyPair.publicKey);
+        const rawPubBytes = new Uint8Array(rawPubBuffer);
+        if (rawPubBytes.length !== 65 || rawPubBytes[0] !== 0x04) {
+            throw new Error('Unexpected ECDH P-256 public key format.');
+        }
+
+        return {
+            keyPair,
+            publicKeyBase64Url: uint8ToBase64Url(rawPubBytes),
+        };
+    }
+
+    async function deriveSharedSession(identity, peerPublicKeyBase64Url, roomSalt) {
+        if (!isAvailable()) {
+            const err = new Error('Web Crypto API is unavailable.');
+            err.code = 'CRYPTO_UNAVAILABLE';
+            throw err;
+        }
+        if (!identity || !identity.keyPair || !identity.publicKeyBase64Url) {
+            throw new Error('Local ECDH identity is not initialized.');
+        }
+        if (typeof roomSalt !== 'string' || roomSalt.length === 0) {
+            throw new Error('Room salt is required for ECDH key derivation.');
+        }
+
+        const peerBytes = base64UrlToUint8(peerPublicKeyBase64Url);
+        if (peerBytes.length !== 65 || peerBytes[0] !== 0x04) {
+            throw new Error('Invalid peer ECDH P-256 public key.');
+        }
+
+        const subtle = getCrypto().subtle;
+        const encoder = new TextEncoder();
+
+        const peerCryptoKey = await subtle.importKey(
+            'raw',
+            peerBytes,
+            { name: 'ECDH', namedCurve: 'P-256' },
+            false,
+            []
+        );
+
+        const sharedBits = await subtle.deriveBits(
+            { name: 'ECDH', public: peerCryptoKey },
+            identity.keyPair.privateKey,
             256
         );
 
+        const myPub = identity.publicKeyBase64Url;
+        const peerPub = peerPublicKeyBase64Url;
+        const transcript = [myPub, peerPub].sort().join(':');
+        const saltBytes = encoder.encode(`${SALT_PREFIX}${roomSalt}`);
+
         const hkdfBaseKey = await subtle.importKey(
             'raw',
-            masterBits,
+            sharedBits,
             'HKDF',
             false,
             ['deriveBits', 'deriveKey']
         );
 
-        const [authBits, sasBits, aesKey] = await Promise.all([
+        const [sasBits, txKey, rxKey, aadDigest] = await Promise.all([
             subtle.deriveBits(
                 {
                     name: 'HKDF',
                     hash: 'SHA-256',
-                    salt: new Uint8Array(0),
-                    info: encoder.encode(AUTH_INFO),
+                    salt: saltBytes,
+                    info: encoder.encode(`${SAS_INFO_PREFIX}${transcript}`),
                 },
                 hkdfBaseKey,
-                256
-            ),
-            subtle.deriveBits(
-                {
-                    name: 'HKDF',
-                    hash: 'SHA-256',
-                    salt: new Uint8Array(0),
-                    info: encoder.encode(SAS_INFO),
-                },
-                hkdfBaseKey,
-                32
+                64
             ),
             subtle.deriveKey(
                 {
                     name: 'HKDF',
                     hash: 'SHA-256',
-                    salt: new Uint8Array(0),
-                    info: encoder.encode(E2EE_INFO),
+                    salt: saltBytes,
+                    info: encoder.encode(`${DIR_INFO_PREFIX}${myPub}->${peerPub}:${transcript}`),
                 },
                 hkdfBaseKey,
-                {
-                    name: 'AES-GCM',
-                    length: 256,
-                },
+                { name: 'AES-GCM', length: 256 },
                 false,
-                ['encrypt', 'decrypt']
+                ['encrypt']
+            ),
+            subtle.deriveKey(
+                {
+                    name: 'HKDF',
+                    hash: 'SHA-256',
+                    salt: saltBytes,
+                    info: encoder.encode(`${DIR_INFO_PREFIX}${peerPub}->${myPub}:${transcript}`),
+                },
+                hkdfBaseKey,
+                { name: 'AES-GCM', length: 256 },
+                false,
+                ['decrypt']
+            ),
+            subtle.digest(
+                'SHA-256',
+                encoder.encode(`${AAD_PREFIX}${roomSalt}:${transcript}`)
             ),
         ]);
 
-        const authVerifier = uint8ToBase64Url(new Uint8Array(authBits));
-        const sasHex = Array.from(new Uint8Array(sasBits), (b) => b.toString(16).padStart(2, '0'))
-            .join('')
-            .toUpperCase();
-        const fingerprint = `${sasHex.slice(0, 4)} · ${sasHex.slice(4, 8)}`;
-
         return {
-            authVerifier,
-            fingerprint,
+            txKey,
+            rxKey,
+            fingerprint: formatSas64(new Uint8Array(sasBits)),
+            aadBytes: new Uint8Array(aadDigest),
+            seenIvs: new Set(),
             roomSalt,
-            aesKey,
+            transcript,
         };
     }
 
-    function activateSession(material) {
-        if (!material || !material.aesKey || !material.roomSalt) {
-            throw new Error('Cannot activate E2EE without complete session material.');
+    async function initLocalIdentity() {
+        localIdentity = await createEcdhIdentity();
+        clearSessionKey();
+        return localIdentity.publicKeyBase64Url;
+    }
+
+    function getLocalPublicKey() {
+        return localIdentity ? localIdentity.publicKeyBase64Url : null;
+    }
+
+    async function completePeerHandshake(peerPublicKeyBase64Url, roomSalt) {
+        if (!localIdentity) {
+            throw new Error('Local ECDH identity is not ready.');
         }
-        derivedKey = material.aesKey;
-        currentFingerprint = material.fingerprint || null;
-        currentAadBytes = encodeAad(material.roomSalt);
+        const session = await deriveSharedSession(localIdentity, peerPublicKeyBase64Url, roomSalt);
+        activateSession(session);
+        return session;
+    }
+
+    function activateSession(session) {
+        if (!session || !session.txKey || !session.rxKey || !session.aadBytes) {
+            throw new Error('Cannot activate E2EE without complete ECDH session.');
+        }
+        activeSession = session;
     }
 
     async function encryptMessage(plainTextData, sessionOverride = null) {
-        const activeKey = sessionOverride ? (sessionOverride.aesKey || sessionOverride) : derivedKey;
-        const aadBytes = sessionOverride && sessionOverride.roomSalt
-            ? encodeAad(sessionOverride.roomSalt)
-            : currentAadBytes;
-
-        if (!activeKey) {
+        const session = sessionOverride || activeSession;
+        if (!session || !session.txKey) {
             throw new Error('Encryption key is not ready.');
         }
 
@@ -250,26 +249,22 @@ const CryptoService = (() => {
         const dataToEncrypt = encoder.encode(String(plainTextData));
         const iv = c.getRandomValues(new Uint8Array(12));
 
-        const params = aadBytes
-            ? { name: 'AES-GCM', iv, additionalData: aadBytes }
-            : { name: 'AES-GCM', iv };
-
-        const encryptedBuffer = await c.subtle.encrypt(params, activeKey, dataToEncrypt);
+        const encryptedBuffer = await c.subtle.encrypt(
+            { name: 'AES-GCM', iv, additionalData: session.aadBytes },
+            session.txKey,
+            dataToEncrypt
+        );
 
         return {
-            v: 1,
+            v: 2,
             ciphertext: uint8ToBase64(new Uint8Array(encryptedBuffer)),
             iv: uint8ToBase64(iv),
         };
     }
 
     async function decryptMessage(payloadOrCiphertext, optionalIv = null, sessionOverride = null) {
-        const activeKey = sessionOverride ? (sessionOverride.aesKey || sessionOverride) : derivedKey;
-        const aadBytes = sessionOverride && sessionOverride.roomSalt
-            ? encodeAad(sessionOverride.roomSalt)
-            : currentAadBytes;
-
-        if (!activeKey) {
+        const session = sessionOverride || activeSession;
+        if (!session || !session.rxKey) {
             throw new Error('Decryption key is not ready.');
         }
 
@@ -301,12 +296,23 @@ const CryptoService = (() => {
             throw new Error('Invalid AES-GCM IV length (must be 12 bytes).');
         }
 
-        const params = aadBytes
-            ? { name: 'AES-GCM', iv: ivBytes, additionalData: aadBytes }
-            : { name: 'AES-GCM', iv: ivBytes };
+        if (session.seenIvs && session.seenIvs.has(ivBase64)) {
+            throw new Error('Replayed message detected (duplicate IV).');
+        }
 
         try {
-            const plainBuffer = await getCrypto().subtle.decrypt(params, activeKey, encryptedBytes);
+            const plainBuffer = await getCrypto().subtle.decrypt(
+                { name: 'AES-GCM', iv: ivBytes, additionalData: session.aadBytes },
+                session.rxKey,
+                encryptedBytes
+            );
+            if (session.seenIvs) {
+                if (session.seenIvs.size >= MAX_TRACKED_IVS) {
+                    const oldest = session.seenIvs.values().next().value;
+                    session.seenIvs.delete(oldest);
+                }
+                session.seenIvs.add(ivBase64);
+            }
             return new TextDecoder().decode(plainBuffer);
         } catch {
             throw new Error('Message decryption failed. Invalid key or corrupted data.');
@@ -314,31 +320,36 @@ const CryptoService = (() => {
     }
 
     function isE2EEReady() {
-        return derivedKey !== null;
+        return activeSession !== null;
     }
 
     function getFingerprint() {
-        return currentFingerprint;
+        return activeSession ? activeSession.fingerprint : null;
+    }
+
+    function clearSessionKey() {
+        activeSession = null;
     }
 
     function clearKey() {
-        derivedKey = null;
-        currentFingerprint = null;
-        currentAadBytes = null;
+        localIdentity = null;
+        activeSession = null;
     }
 
     return {
         isAvailable,
-        deriveSessionMaterial,
+        createEcdhIdentity,
+        deriveSharedSession,
+        initLocalIdentity,
+        getLocalPublicKey,
+        completePeerHandshake,
         activateSession,
         encryptMessage,
         decryptMessage,
         isE2EEReady,
         getFingerprint,
+        clearSessionKey,
         clearKey,
-        generatePassphrase,
-        utf8ToBase64Url,
-        base64UrlToUtf8,
     };
 })();
 

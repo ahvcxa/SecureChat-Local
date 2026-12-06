@@ -1,6 +1,10 @@
 /**
  * public/chat.js
- * Client integration for SecureChat Local (Warm Paper & Ink UI + Zero-Knowledge E2EE).
+ * Client integration for SecureChat Local (v2.1):
+ * - Passwordless single-use invite links (?invite=<token>, zero secrets in URL)
+ * - Ephemeral browser-to-browser ECDH (P-256) handshake + SAS verification
+ * - On-demand HTTPS remote tunnel toggle for phone & cross-location access
+ * - 4-theme switcher (Warm Paper, Warm Charcoal, Uranium Pistachio, Pitch Black)
  */
 
 'use strict';
@@ -12,24 +16,29 @@ const loginOverlay = document.getElementById('loginOverlay');
 const loginHeading = document.getElementById('loginHeading');
 const loginSubtitle = document.getElementById('loginSubtitle');
 const cryptoWarning = document.getElementById('cryptoWarning');
+const entryTunnelBanner = document.getElementById('entryTunnelBanner');
+const entryTunnelText = document.getElementById('entryTunnelText');
+const entryTunnelBtn = document.getElementById('entryTunnelBtn');
 const loginForm = document.getElementById('loginForm');
 const nicknameInput = document.getElementById('nicknameInput');
-const roomSecretGroup = document.getElementById('roomSecretGroup');
-const roomSecretInput = document.getElementById('roomSecretInput');
-const generateSecretBtn = document.getElementById('generateSecretBtn');
-const toggleSecretBtn = document.getElementById('toggleSecretBtn');
+const hostPinGroup = document.getElementById('hostPinGroup');
+const hostPinInput = document.getElementById('hostPinInput');
 const joinBtn = document.getElementById('joinBtn');
 
 const statusBadge = document.getElementById('statusBadge');
 const statusText = document.getElementById('statusText');
 const fingerprintChip = document.getElementById('fingerprintChip');
 const fingerprintText = document.getElementById('fingerprintText');
+const headerTunnelBtn = document.getElementById('headerTunnelBtn');
+const headerTunnelLabel = document.getElementById('headerTunnelLabel');
 const copyInviteBtn = document.getElementById('copyInviteBtn');
 const muteBtn = document.getElementById('muteBtn');
 const muteIconOn = document.getElementById('muteIconOn');
 const muteIconOff = document.getElementById('muteIconOff');
 const themeBtn = document.getElementById('themeBtn');
+const headerThemeMenu = document.getElementById('headerThemeMenu');
 const entryThemeBtn = document.getElementById('entryThemeBtn');
+const entryThemeMenu = document.getElementById('entryThemeMenu');
 const shutdownBtn = document.getElementById('shutdownBtn');
 
 const chatContainer = document.getElementById('chatContainer');
@@ -53,8 +62,8 @@ const shutdownCancel = document.getElementById('shutdownCancel');
 const shutdownConfirm = document.getElementById('shutdownConfirm');
 
 const ACK_TIMEOUT_MS = 8000;
+const VALID_THEMES = ['paper', 'charcoal', 'uranium', 'void'];
 
-// Emoji Data
 const EMOJI_SHORTCUTS = {
     ':smile:': '😄', ':grin:': '😁', ':laugh:': '😂', ':wink:': '😉',
     ':cool:': '😎', ':thinking:': '🤔', ':cry:': '😢', ':party:': '🥳',
@@ -72,22 +81,30 @@ const COMMON_EMOJIS = [
     '🎉', '🚀', '💡', '✅', '❌', '⚠️', '🔒', '☕',
 ];
 
-// Session State (strictly RAM-only; zero plaintext persisted to disk)
+// Session State (RAM-only)
 let isJoined = false;
 let isJoining = false;
 let isSending = false;
+let isTunnelBusy = false;
 let mySocketId = null;
 let myNickname = null;
-let activeRoomSecret = null;
+let activeRoomSalt = null;
 let pendingInviteToken = null;
-let pendingInviteSecret = null;
+let pendingHostKey = null;
+let activeHostSessionToken = null;
+let latestInviteUrl = null;
 let serverInfo = {
     hasRoom: false,
     userCount: 0,
     maxUsers: 2,
     roomSalt: null,
+    publicUrl: null,
+    tunnelProvider: null,
+    isHost: false,
+    requiresHostAuth: false,
     canShutdown: false,
-    shutdownToken: null,
+    canManageTunnel: false,
+    hostToken: null,
 };
 
 let lastMessageSender = null;
@@ -115,7 +132,7 @@ class NotificationManager {
             try {
                 await Notification.requestPermission();
             } catch {
-                // Ignore blocked permission prompts
+                // Ignore blocked prompts
             }
         }
     }
@@ -191,76 +208,94 @@ class NotificationManager {
 const notificationManager = new NotificationManager();
 
 // ==========================================================================
-// Theme Management (persists only visual preference, never chat content)
+// 4-Theme Manager (paper, charcoal, uranium, void)
 // ==========================================================================
 
 const THEME_STORAGE_KEY = 'securechat_theme';
 
-function applyTheme(theme) {
-    const resolved = theme === 'dark' ? 'dark' : 'light';
+function normalizeThemeName(raw) {
+    if (raw === 'light') return 'paper';
+    if (raw === 'dark') return 'charcoal';
+    if (VALID_THEMES.includes(raw)) return raw;
+    return null;
+}
+
+function applyTheme(themeName) {
+    const resolved = normalizeThemeName(themeName) || 'paper';
     document.documentElement.setAttribute('data-theme', resolved);
+
+    document.querySelectorAll('[data-theme-choice]').forEach((btn) => {
+        const active = btn.dataset.themeChoice === resolved;
+        btn.classList.toggle('is-selected', active);
+        btn.setAttribute('aria-checked', active ? 'true' : 'false');
+    });
+
     try {
         localStorage.setItem(THEME_STORAGE_KEY, resolved);
     } catch {
-        // Ignore storage errors
+        // Ignore storage restrictions
     }
 }
 
 function initTheme() {
     let saved = null;
     try {
-        saved = localStorage.getItem(THEME_STORAGE_KEY);
+        saved = normalizeThemeName(localStorage.getItem(THEME_STORAGE_KEY));
     } catch {
         saved = null;
     }
-    if (saved === 'dark' || saved === 'light') {
+    if (saved) {
         applyTheme(saved);
     } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
-        applyTheme('dark');
+        applyTheme('charcoal');
     } else {
-        applyTheme('light');
+        applyTheme('paper');
     }
 }
 
-function toggleTheme() {
-    const current = document.documentElement.getAttribute('data-theme');
-    applyTheme(current === 'dark' ? 'light' : 'dark');
-}
+document.querySelectorAll('[data-theme-choice]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+        applyTheme(btn.dataset.themeChoice);
+        closePopovers();
+    });
+});
 
-themeBtn.addEventListener('click', toggleTheme);
-entryThemeBtn.addEventListener('click', toggleTheme);
+entryThemeBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const willOpen = entryThemeMenu.classList.contains('hidden');
+    closePopovers();
+    if (willOpen) {
+        entryThemeMenu.classList.remove('hidden');
+        entryThemeBtn.setAttribute('aria-expanded', 'true');
+    }
+});
+
+themeBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const willOpen = headerThemeMenu.classList.contains('hidden');
+    closePopovers();
+    if (willOpen) {
+        headerThemeMenu.classList.remove('hidden');
+        themeBtn.setAttribute('aria-expanded', 'true');
+    }
+});
+
 initTheme();
 
 // ==========================================================================
-// Invite URL Parsing (?invite=<token>#k=<base64urlSecret>)
+// Passwordless Invite URL Parsing (?invite=<token> ONLY, zero password in URL)
 // ==========================================================================
 
 function parseInviteFromLocation() {
     const params = new URLSearchParams(window.location.search);
     const inviteToken = params.get('invite');
-    let inviteSecret = null;
-    let hasFragmentKey = false;
-
-    if (window.location.hash && window.location.hash.length > 1) {
-        const hashParams = new URLSearchParams(window.location.hash.slice(1));
-        const encodedKey = hashParams.get('k');
-        if (encodedKey) {
-            hasFragmentKey = true;
-            try {
-                inviteSecret = CryptoService.base64UrlToUtf8(encodedKey);
-            } catch {
-                inviteSecret = null;
-            }
-        }
-    }
-
+    const hostKey = params.get('host');
     if (inviteToken) {
         pendingInviteToken = inviteToken;
-        pendingInviteSecret = inviteSecret;
+    } else if (hostKey) {
+        pendingHostKey = hostKey;
     }
-
-    // Always scrub invite token and/or #k secret fragment from browser URL bar
-    if ((inviteToken || hasFragmentKey) && window.history && window.history.replaceState) {
+    if ((inviteToken || hostKey || window.location.hash) && window.history && window.history.replaceState) {
         window.history.replaceState({}, document.title, window.location.pathname);
     }
 }
@@ -268,10 +303,10 @@ function parseInviteFromLocation() {
 parseInviteFromLocation();
 
 // ==========================================================================
-// UI Helpers
+// UI Helpers & Remote Tunnel Controls
 // ==========================================================================
 
-function showToast(message, duration = 3400, variant = 'error') {
+function showToast(message, duration = 3600, variant = 'error') {
     toastEl.textContent = message;
     toastEl.className = `toast is-visible toast--${variant}`;
     clearTimeout(toastTimer);
@@ -294,25 +329,116 @@ function updateStatus(mode, label) {
     }
 }
 
+function updateTunnelUI() {
+    const hasPublic = Boolean(serverInfo.publicUrl);
+    const canManage = Boolean(serverInfo.canManageTunnel);
+
+    // Entry screen tunnel banner (visible only to direct host)
+    entryTunnelBanner.classList.toggle('hidden', !serverInfo.isHost);
+    entryTunnelBanner.classList.toggle('is-live', hasPublic);
+    if (hasPublic) {
+        entryTunnelText.textContent = `HTTPS: ${serverInfo.publicUrl}`;
+        entryTunnelBtn.textContent = isTunnelBusy ? 'Kapatılıyor...' : 'Tüneli Kapat';
+    } else {
+        entryTunnelText.textContent = 'Yalnızca yerel erişim';
+        entryTunnelBtn.textContent = isTunnelBusy ? 'Açılıyor...' : 'Uzak Link Aç';
+    }
+    entryTunnelBtn.classList.toggle('hidden', !canManage);
+    entryTunnelBtn.disabled = isTunnelBusy;
+
+    // Chat header tunnel button (visible to host)
+    headerTunnelBtn.classList.toggle('hidden', !canManage);
+    headerTunnelBtn.classList.toggle('is-tunnel-live', hasPublic);
+    headerTunnelBtn.disabled = isTunnelBusy;
+    if (isTunnelBusy) {
+        headerTunnelLabel.textContent = hasPublic ? 'Kapanıyor...' : 'Açılıyor...';
+    } else if (hasPublic) {
+        headerTunnelLabel.textContent = 'Uzak HTTPS';
+        headerTunnelBtn.title = `Aktif uzak HTTPS adresi: ${serverInfo.publicUrl} — kapatmak için tıklayın`;
+    } else {
+        headerTunnelLabel.textContent = 'Uzak Link Aç';
+        headerTunnelBtn.title = 'Telefon ve başka lokasyonlardan bağlanmak için geçici HTTPS tüneli aç';
+    }
+
+    // Refresh empty room card if visible so the new HTTPS link appears immediately
+    if (document.getElementById('emptyRoomCard')) {
+        renderEmptyRoomCard();
+    }
+}
+
+async function toggleRemoteTunnel() {
+    if (isTunnelBusy || !serverInfo.hostToken || !serverInfo.canManageTunnel) return;
+
+    const stopping = Boolean(serverInfo.publicUrl);
+    const endpoint = stopping ? '/api/tunnel/stop' : '/api/tunnel/start';
+    isTunnelBusy = true;
+    updateTunnelUI();
+
+    try {
+        const res = await fetch(endpoint, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-Host-Token': serverInfo.hostToken,
+            },
+            body: JSON.stringify({ token: serverInfo.hostToken }),
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data || !data.ok) {
+            throw new Error(data?.error || 'Tünel işlemi başarısız oldu.');
+        }
+
+        serverInfo.publicUrl = data.publicUrl || null;
+        serverInfo.tunnelProvider = data.provider || null;
+        if (stopping) {
+            showToast('Uzak HTTPS tüneli kapatıldı.', 3200, 'info');
+        } else {
+            showToast(`Uzak HTTPS hazır (${data.provider}): artık telefondan/her yerden bağlanılabilir.`, 4800, 'success');
+        }
+    } catch (err) {
+        showToast(err.message || 'Uzak HTTPS tüneli açılamadı.');
+    } finally {
+        isTunnelBusy = false;
+        updateTunnelUI();
+    }
+}
+
+entryTunnelBtn.addEventListener('click', toggleRemoteTunnel);
+headerTunnelBtn.addEventListener('click', toggleRemoteTunnel);
+
+function setComposerEnabled(enabled, customPlaceholder) {
+    messageInput.disabled = !enabled;
+    sendMessageBtn.disabled = !enabled;
+    emojiBtn.disabled = !enabled;
+    // Allow Actions menu (e.g. /quit) whenever joined in a room
+    actionsBtn.disabled = !isJoined;
+    messageInput.placeholder = customPlaceholder || (enabled
+        ? 'Şifreli mesaj yazın...'
+        : 'Karşı taraf katıldığında ECDH şifreleme otomatik kurulacak...');
+}
+
 function updateRoomStatusFromParticipants(participants) {
     const list = Array.isArray(participants) ? participants : [];
     const peer = list.find((p) => p.id !== mySocketId);
     const hasSpace = list.length < serverInfo.maxUsers;
 
     copyInviteBtn.classList.toggle('hidden', !isJoined || !hasSpace);
-    if (peer) {
-        updateStatus('ready', `E2EE · ${peer.nickname}`);
+
+    if (peer && CryptoService.isE2EEReady()) {
+        updateStatus('ready', `ECDH · ${peer.nickname}`);
+        fingerprintText.textContent = CryptoService.getFingerprint() || '';
+        fingerprintChip.classList.toggle('hidden', !CryptoService.getFingerprint());
+        setComposerEnabled(true);
         removeEmptyRoomCard();
+    } else if (peer) {
+        updateStatus('waiting', `El sıkışılıyor · ${peer.nickname}`);
+        setComposerEnabled(false, 'ECDH şifreleme anahtarı kuruluyor...');
     } else {
         updateStatus('waiting', 'Karşı taraf bekleniyor (1/2)');
+        fingerprintChip.classList.add('hidden');
+        fingerprintText.textContent = '';
+        setComposerEnabled(false);
     }
-}
-
-function setComposerEnabled(enabled) {
-    messageInput.disabled = !enabled;
-    sendMessageBtn.disabled = !enabled;
-    actionsBtn.disabled = !enabled;
-    emojiBtn.disabled = !enabled;
 }
 
 function autoResizeTextarea() {
@@ -354,54 +480,56 @@ function closePopovers() {
     actionsBtn.setAttribute('aria-expanded', 'false');
     emojiPopover.classList.add('hidden');
     emojiBtn.setAttribute('aria-expanded', 'false');
+    headerThemeMenu.classList.add('hidden');
+    themeBtn.setAttribute('aria-expanded', 'false');
+    entryThemeMenu.classList.add('hidden');
+    entryThemeBtn.setAttribute('aria-expanded', 'false');
 }
 
 function refreshEntryMode() {
     const cryptoReady = CryptoService.isAvailable();
     cryptoWarning.classList.toggle('hidden', cryptoReady);
 
-    const hasInviteWithKey = Boolean(pendingInviteToken && pendingInviteSecret);
-    const hasInviteWithoutKey = Boolean(pendingInviteToken && !pendingInviteSecret);
+    const hasInvite = Boolean(pendingInviteToken);
+    const hasHostKey = Boolean(pendingHostKey);
     const isFull = serverInfo.userCount >= serverInfo.maxUsers;
+    const needsRemotePin = !hasInvite && !hasHostKey && !serverInfo.hasRoom && Boolean(serverInfo.requiresHostAuth);
 
-    if (hasInviteWithKey) {
+    let allowSubmit = cryptoReady && !isJoining;
+    hostPinGroup.classList.toggle('hidden', !needsRemotePin);
+    hostPinInput.required = needsRemotePin;
+
+    if (hasInvite) {
         loginHeading.textContent = 'Davetle Güvenli Katılım';
-        loginSubtitle.textContent = 'Tek kullanımlık davet anahtarı algılandı. Sadece görünen adınızı girip sohbete katılın.';
-        roomSecretGroup.classList.add('hidden');
-        roomSecretInput.required = false;
-        if (!isJoining) joinBtn.textContent = 'Davetle Katıl';
-    } else if (hasInviteWithoutKey) {
-        loginHeading.textContent = 'Davetle Katıl';
-        loginSubtitle.textContent = 'Davet kodu bulundu ancak parola bağlantıda yok; oda parolasını manuel girin.';
-        roomSecretGroup.classList.remove('hidden');
-        generateSecretBtn.classList.add('hidden');
-        roomSecretInput.required = true;
-        if (!isJoining) joinBtn.textContent = 'Davetle Katıl';
+        loginSubtitle.textContent = 'Parolasız tek kullanımlık davet algılandı. Görünen adınızı yazın; ECDH (P-256) anahtarı otomatik kurulacak.';
+        if (!isJoining) joinBtn.textContent = 'Odaya Katıl';
     } else if (isFull) {
         loginHeading.textContent = 'Oda Şu An Dolu (2/2)';
-        loginSubtitle.textContent = 'İki kullanıcı sohbeti aktif. Katılımcılardan biri ayrıldığında tekrar deneyebilirsiniz.';
-        roomSecretGroup.classList.remove('hidden');
-        generateSecretBtn.classList.add('hidden');
-        roomSecretInput.required = true;
-        if (!isJoining) joinBtn.textContent = 'Tekrar Dene';
+        loginSubtitle.textContent = 'İki kişilik canlı oturum aktif. Katılımcılardan biri ayrıldığında yeni davet oluşturulabilir.';
+        if (!isJoining) joinBtn.textContent = 'Oda Dolu';
+        allowSubmit = false;
     } else if (serverInfo.hasRoom) {
-        loginHeading.textContent = 'Aktif Odaya Katıl';
-        loginSubtitle.textContent = 'Odada 1 kişi bekliyor. Ortak oda parolasını girerek uçtan uca şifreli sohbete bağlanın.';
-        roomSecretGroup.classList.remove('hidden');
-        generateSecretBtn.classList.add('hidden');
-        roomSecretInput.required = true;
-        if (!isJoining) joinBtn.textContent = 'Odaya Katıl';
+        loginHeading.textContent = 'Aktif Oda Bulundu';
+        loginSubtitle.textContent = 'Mevcut odaya katılmak için oda sahibinin tek kullanımlık davet bağlantısını açın.';
+        if (!isJoining) joinBtn.textContent = 'Davet Gerekli';
+        allowSubmit = false;
+    } else if (hasHostKey) {
+        loginHeading.textContent = 'Oda Sahibi Girişi';
+        loginSubtitle.textContent = 'Tek-tık sahip bağlantısı algılandı. Görünen adınızı yazıp şifreli odayı başlatın.';
+        if (!isJoining) joinBtn.textContent = 'Şifreli Oda Oluştur';
+    } else if (needsRemotePin) {
+        loginHeading.textContent = 'Sunucu Sahibi Girişi';
+        loginSubtitle.textContent = 'Termux ekranındaki 6 haneli Sahip Kodunu girerek bu tarayıcıdan oda açabilir ve arkadaşınızı parolasız davet edebilirsiniz.';
+        if (!isJoining) joinBtn.textContent = 'Şifreli Oda Oluştur';
     } else {
         loginHeading.textContent = 'Yeni Şifreli Oda Kur';
-        loginSubtitle.textContent = 'İlk katılan olarak oda parolasını siz belirlersiniz. Parola sunucuya asla gönderilmez.';
-        roomSecretGroup.classList.remove('hidden');
-        generateSecretBtn.classList.remove('hidden');
-        roomSecretInput.required = true;
-        if (!isJoining) joinBtn.textContent = 'Odayı Başlat';
+        loginSubtitle.textContent = 'Parola gerektirmez. Odayı açıp tek kullanımlık davet linkini paylaşın; iki tarayıcı ECDH (P-256) ile doğrudan şifreli bağlanır.';
+        if (!isJoining) joinBtn.textContent = 'Şifreli Oda Oluştur';
     }
 
-    joinBtn.disabled = !cryptoReady || isJoining;
-    shutdownBtn.classList.toggle('hidden', !serverInfo.canShutdown);
+    joinBtn.disabled = !allowSubmit;
+    shutdownBtn.classList.toggle('hidden', !(serverInfo.canShutdown || activeHostSessionToken));
+    updateTunnelUI();
 }
 
 async function fetchRoomInfo() {
@@ -455,7 +583,25 @@ function renderEmptyRoomCard() {
     title.textContent = 'Oda hazır — karşı taraf bekleniyor';
 
     const desc = document.createElement('p');
-    desc.textContent = 'Tek kullanımlık davet bağlantısını paylaşın. Parola URL parçasında (#) taşınır ve sunucuya ulaşmaz.';
+    desc.textContent = serverInfo.publicUrl
+        ? 'Uzak HTTPS tüneli açık! Aşağıdaki parolasız tek kullanımlık davet bağlantısını telefon veya başka lokasyondaki arkadaşınıza gönderin.'
+        : 'Parolasız davet bağlantısını kopyalayın. Başka ağdan veya telefondan bağlanmak için önce "Uzak Erişim Aç (HTTPS)" düğmesine tıklayın.';
+
+    card.append(title, desc);
+
+    if (latestInviteUrl) {
+        const inviteChip = document.createElement('div');
+        inviteChip.id = 'inviteLinkOutput';
+        inviteChip.className = 'empty-room-url';
+        inviteChip.textContent = latestInviteUrl;
+        inviteChip.title = 'Parolasız tek kullanımlık davet bağlantısı';
+        card.appendChild(inviteChip);
+    } else if (serverInfo.publicUrl) {
+        const urlChip = document.createElement('div');
+        urlChip.className = 'empty-room-url';
+        urlChip.textContent = `HTTPS: ${serverInfo.publicUrl}`;
+        card.appendChild(urlChip);
+    }
 
     const actions = document.createElement('div');
     actions.className = 'empty-room-actions';
@@ -465,9 +611,19 @@ function renderEmptyRoomCard() {
     inviteAction.className = 'btn-secondary';
     inviteAction.textContent = 'Davet Bağlantısını Kopyala';
     inviteAction.addEventListener('click', createAndCopyInvite);
-
     actions.appendChild(inviteAction);
-    card.append(title, desc, actions);
+
+    if (serverInfo.canManageTunnel && !serverInfo.publicUrl) {
+        const tunnelAction = document.createElement('button');
+        tunnelAction.type = 'button';
+        tunnelAction.className = 'btn-secondary';
+        tunnelAction.disabled = isTunnelBusy;
+        tunnelAction.textContent = isTunnelBusy ? 'Tünel açılıyor...' : 'Uzak Erişim Aç (HTTPS)';
+        tunnelAction.addEventListener('click', toggleRemoteTunnel);
+        actions.appendChild(tunnelAction);
+    }
+
+    card.appendChild(actions);
     chatContainer.appendChild(card);
 }
 
@@ -559,7 +715,7 @@ function appendMessage(text, type, timestamp = null, senderNick = null, messageI
 
         const lockWrap = document.createElement('span');
         lockWrap.className = 'message-lock';
-        lockWrap.title = 'AES-256-GCM uçtan uca şifreli';
+        lockWrap.title = 'ECDH (P-256) + AES-256-GCM uçtan uca şifreli';
         lockWrap.appendChild(createLockIcon());
 
         const timeEl = document.createElement('span');
@@ -610,11 +766,11 @@ function removeLastBubbleByType(type, targetId = null) {
 }
 
 // ==========================================================================
-// Invite Link Creation
+// Passwordless Invite Link Creation (?invite=<token>, ZERO secret in URL)
 // ==========================================================================
 
 function createAndCopyInvite() {
-    if (!socket.connected || !isJoined || !activeRoomSecret) {
+    if (!socket.connected || !isJoined) {
         showToast('Davet linki üretmek için önce bir odada olmalısınız.');
         return;
     }
@@ -625,17 +781,26 @@ function createAndCopyInvite() {
             return;
         }
 
-        const encodedSecret = CryptoService.utf8ToBase64Url(activeRoomSecret);
-        const inviteUrl = `${window.location.origin}${window.location.pathname}?invite=${encodeURIComponent(response.token)}#k=${encodeURIComponent(encodedSecret)}`;
+        const baseOrigin = response.publicUrl || serverInfo.publicUrl || window.location.origin;
+        const inviteUrl = `${baseOrigin}${window.location.pathname}?invite=${encodeURIComponent(response.token)}`;
+        latestInviteUrl = inviteUrl;
+        if (document.getElementById('emptyRoomCard')) {
+            renderEmptyRoomCard();
+        }
+        const isLocalOnly = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])/i.test(baseOrigin);
+
+        const successMsg = isLocalOnly
+            ? 'Yerel davet kopyalandı (parolasız). Başka ağ/telefon için "Uzak Link Aç" kullanın.'
+            : 'Uzak HTTPS davet bağlantısı kopyalandı (parolasız, tek kullanımlık, 5 dk geçerli).';
 
         if (navigator.clipboard && navigator.clipboard.writeText) {
             navigator.clipboard.writeText(inviteUrl).then(() => {
-                showToast('Davet bağlantısı kopyalandı (tek kullanımlık, 5 dk geçerli).', 4200, 'success');
+                showToast(successMsg, 4600, 'success');
             }).catch(() => {
-                window.prompt('Davet bağlantısını kopyalayın:', inviteUrl);
+                window.prompt('Parolasız davet bağlantısını kopyalayın:', inviteUrl);
             });
         } else {
-            window.prompt('Davet bağlantısını kopyalayın:', inviteUrl);
+            window.prompt('Parolasız davet bağlantısını kopyalayın:', inviteUrl);
         }
     });
 }
@@ -652,7 +817,10 @@ function leaveClientSession(systemNotice, options = {}) {
     isSending = false;
     mySocketId = null;
     myNickname = null;
-    activeRoomSecret = null;
+    activeRoomSalt = null;
+    activeHostSessionToken = null;
+    latestInviteUrl = null;
+    hostPinInput.value = '';
     CryptoService.clearKey();
     notificationManager.clearTabNotification();
 
@@ -663,7 +831,6 @@ function leaveClientSession(systemNotice, options = {}) {
     fingerprintChip.classList.add('hidden');
     fingerprintText.textContent = '';
     typingBar.textContent = '';
-    roomSecretInput.value = '';
 
     chatContainer.replaceChildren();
     resetGroupTracking();
@@ -682,41 +849,13 @@ function leaveClientSession(systemNotice, options = {}) {
 }
 
 // ==========================================================================
-// History Decryption
-// ==========================================================================
-
-async function loadHistory(serverMessages) {
-    if (!Array.isArray(serverMessages) || serverMessages.length === 0) {
-        return;
-    }
-
-    let decodedCount = 0;
-    for (const msg of serverMessages) {
-        try {
-            const decryptedText = await CryptoService.decryptMessage(msg.payload);
-            const isMine = msg.sender_id === mySocketId ||
-                (myNickname && String(msg.nickname || '').toLowerCase() === myNickname.toLowerCase());
-            const type = isMine ? 'sent' : 'received';
-            appendMessage(decryptedText, type, msg.timestamp, msg.nickname || 'Anonymous', msg.id);
-            decodedCount++;
-        } catch (err) {
-            console.warn('Could not decrypt historical message:', err.message);
-        }
-    }
-
-    if (decodedCount > 0) {
-        addSystemMessage(`${decodedCount} şifreli geçmiş mesaj çözüldü.`);
-    }
-}
-
-// ==========================================================================
-// Socket Events
+// Socket Events & ECDH Handshake Lifecycle
 // ==========================================================================
 
 socket.on('connect_error', () => {
     isJoining = false;
     refreshEntryMode();
-    showToast('Yerel sunucuya bağlanılamadı. Sunucunun açık olduğundan emin olun.');
+    showToast('Sunucuya bağlanılamadı. Sunucunun açık olduğundan emin olun.');
 });
 
 socket.on('disconnect', () => {
@@ -729,36 +868,87 @@ socket.on('disconnect', () => {
 });
 
 socket.on('room_info_changed', (info) => {
-    if (!info || isJoined) return;
+    if (!info) return;
     serverInfo = {
         ...serverInfo,
         hasRoom: Boolean(info.hasRoom),
         userCount: Number(info.userCount || 0),
         maxUsers: Number(info.maxUsers || 2),
         roomSalt: info.roomSalt || serverInfo.roomSalt,
+        publicUrl: info.publicUrl !== undefined ? info.publicUrl : serverInfo.publicUrl,
+        tunnelProvider: info.tunnelProvider !== undefined ? info.tunnelProvider : serverInfo.tunnelProvider,
     };
-    refreshEntryMode();
+    if (!isJoined) {
+        refreshEntryMode();
+    } else {
+        updateTunnelUI();
+    }
 });
 
 socket.on('server_shutting_down', () => {
     if (socket.io && socket.io.opts) {
         socket.io.opts.reconnection = false;
     }
-    leaveClientSession('Yerel sunucu kapatıldı. Bu pencereyi güvenle kapatabilirsiniz.', {
+    leaveClientSession('Sunucu ve tünel kapatıldı. Bu pencereyi güvenle kapatabilirsiniz.', {
         skipRoomFetch: true,
         toastVariant: 'success',
     });
 });
 
-socket.on('user_joined', (data) => {
-    addSystemMessage(`${data.nickname || 'Katılımcı'} odaya katıldı.`);
-    updateRoomStatusFromParticipants(data.participants);
+socket.on('room_salt_rotated', ({ roomSalt }) => {
+    if (roomSalt) {
+        activeRoomSalt = roomSalt;
+        serverInfo.roomSalt = roomSalt;
+    }
 });
 
-socket.on('user_left', (data) => {
+socket.on('user_joined', async (data) => {
+    if (!isJoined || !data) return;
+    latestInviteUrl = null;
+    addSystemMessage(`${data.nickname || 'Katılımcı'} odaya katıldı. ECDH (P-256) anahtarı kuruluyor...`);
+
+    try {
+        const salt = data.roomSalt || activeRoomSalt || serverInfo.roomSalt;
+        activeRoomSalt = salt;
+        const session = await CryptoService.completePeerHandshake(data.publicKey, salt);
+        updateRoomStatusFromParticipants(data.participants);
+        addSystemMessage(`ECDH şifreleme aktif — Güvenlik kodu: ${session.fingerprint} (karşı tarafla doğrulayın).`);
+        messageInput.focus();
+    } catch (err) {
+        console.error('ECDH handshake failed on host:', err);
+        CryptoService.clearSessionKey();
+        showToast('ECDH anahtar el sıkışması başarısız oldu.');
+        updateRoomStatusFromParticipants(data.participants);
+    }
+});
+
+socket.on('room_closed_by_host', (data) => {
+    leaveClientSession(`${data?.nickname || 'Oda sahibi'} odayı kapattı. Tüm anahtarlar ve mesajlar temizlendi.`);
+});
+
+socket.on('user_left', async (data) => {
     typingBar.textContent = '';
-    addSystemMessage(`${data.nickname || 'Katılımcı'} odadan ayrıldı.`);
+    latestInviteUrl = null;
+    CryptoService.clearSessionKey();
+    addSystemMessage(`${data.nickname || 'Katılımcı'} odadan ayrıldı. Geçici ECDH oturum anahtarı bellekten silindi.`);
+
+    // Rotate local ECDH keypair and await server ACK before re-enabling invites
+    copyInviteBtn.disabled = true;
+    if (isJoined && CryptoService.isAvailable()) {
+        try {
+            const freshPubKey = await CryptoService.initLocalIdentity();
+            await emitWithTimeout('update_public_key', { publicKey: freshPubKey });
+        } catch (err) {
+            console.error('Failed to rotate local ECDH identity:', err);
+            showToast('Yeni ECDH anahtarı yenilenemedi; odadan çıkıp tekrar oluşturun.');
+        }
+    }
+    copyInviteBtn.disabled = false;
+
     updateRoomStatusFromParticipants(data.participants);
+    if (isJoined && (!data.participants || data.participants.length < 2)) {
+        renderEmptyRoomCard();
+    }
 });
 
 socket.on('peer_typing', (data) => {
@@ -844,8 +1034,9 @@ shutdownCancel.addEventListener('click', () => {
 
 shutdownConfirm.addEventListener('click', async () => {
     shutdownModal.classList.add('hidden');
-    if (!serverInfo.shutdownToken) {
-        showToast('Sunucu kapatma yetkisi yalnızca yerel makinede geçerlidir.');
+    const tokenForShutdown = activeHostSessionToken || serverInfo.hostToken;
+    if (!tokenForShutdown) {
+        showToast('Sunucu kapatma yetkisi yalnızca oda sahibinde geçerlidir.');
         return;
     }
     try {
@@ -853,9 +1044,9 @@ shutdownConfirm.addEventListener('click', async () => {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
-                'X-Shutdown-Token': serverInfo.shutdownToken,
+                'X-Host-Token': tokenForShutdown,
             },
-            body: JSON.stringify({ token: serverInfo.shutdownToken }),
+            body: JSON.stringify({ token: tokenForShutdown }),
         });
         if (!res.ok) {
             const errBody = await res.json().catch(() => null);
@@ -865,7 +1056,7 @@ shutdownConfirm.addEventListener('click', async () => {
         if (socket.io && socket.io.opts) {
             socket.io.opts.reconnection = false;
         }
-        leaveClientSession('Yerel sunucu kapatıldı. Sekmeyi güvenle kapatabilirsiniz.', {
+        leaveClientSession('Sunucu ve tünel kapatıldı. Sekmeyi güvenle kapatabilirsiniz.', {
             skipRoomFetch: true,
             toastVariant: 'success',
         });
@@ -943,7 +1134,7 @@ async function sendMessage() {
     }
 
     if (!CryptoService.isE2EEReady()) {
-        showToast('Şifreleme anahtarı hazır değil.');
+        showToast('Karşı taraf katılmadan canlı ECDH mesajı gönderilemez.');
         return;
     }
 
@@ -957,7 +1148,7 @@ async function sendMessage() {
 
         socket.timeout(ACK_TIMEOUT_MS).emit('send_message', payloadStr, (err, response) => {
             isSending = false;
-            sendMessageBtn.disabled = !isJoined;
+            sendMessageBtn.disabled = !isJoined || !CryptoService.isE2EEReady();
 
             if (err) {
                 showToast('Mesaj zaman aşımına uğradı. Lütfen tekrar deneyin.');
@@ -974,7 +1165,7 @@ async function sendMessage() {
         });
     } catch (err) {
         isSending = false;
-        sendMessageBtn.disabled = !isJoined;
+        sendMessageBtn.disabled = !isJoined || !CryptoService.isE2EEReady();
         console.error('Encryption failed:', err);
         showToast('Mesaj şifrelenemedi.');
     }
@@ -989,7 +1180,7 @@ function stopTypingSignal() {
 }
 
 // ==========================================================================
-// Composer Controls (Actions Menu, Emoji Picker, Mute, Secret Helpers)
+// Composer Controls
 // ==========================================================================
 
 COMMON_EMOJIS.forEach((emoji) => {
@@ -1038,8 +1229,13 @@ emojiBtn.addEventListener('click', (e) => {
 });
 
 document.addEventListener('click', (e) => {
-    if (!actionsMenu.contains(e.target) && !actionsBtn.contains(e.target) &&
-        !emojiPopover.contains(e.target) && !emojiBtn.contains(e.target)) {
+    const insidePopover =
+        actionsMenu.contains(e.target) || actionsBtn.contains(e.target) ||
+        emojiPopover.contains(e.target) || emojiBtn.contains(e.target) ||
+        headerThemeMenu.contains(e.target) || themeBtn.contains(e.target) ||
+        entryThemeMenu.contains(e.target) || entryThemeBtn.contains(e.target);
+
+    if (!insidePopover) {
         closePopovers();
     }
 });
@@ -1063,25 +1259,9 @@ muteBtn.addEventListener('click', () => {
     muteBtn.title = muted ? 'Bildirim sesleri kapalı — açmak için tıklayın' : 'Bildirim sesleri açık — susturmak için tıklayın';
 });
 
-generateSecretBtn.addEventListener('click', () => {
-    try {
-        roomSecretInput.value = CryptoService.generatePassphrase();
-        roomSecretInput.type = 'text';
-        roomSecretInput.focus();
-        roomSecretInput.select();
-    } catch {
-        showToast('Rastgele parola üretilemedi.');
-    }
-});
-
-toggleSecretBtn.addEventListener('click', () => {
-    roomSecretInput.type = roomSecretInput.type === 'password' ? 'text' : 'password';
-    roomSecretInput.focus();
-});
-
 messageInput.addEventListener('input', () => {
     autoResizeTextarea();
-    if (!isJoined || !socket.connected) return;
+    if (!isJoined || !socket.connected || !CryptoService.isE2EEReady()) return;
     if (!isCurrentlyTyping) {
         isCurrentlyTyping = true;
         socket.emit('typing', { isTyping: true });
@@ -1100,7 +1280,7 @@ messageInput.addEventListener('keydown', (e) => {
 sendMessageBtn.addEventListener('click', sendMessage);
 
 // ==========================================================================
-// Login / Join Flow (Zero-Knowledge PBKDF2 + HKDF with Stale-Salt Retry)
+// Passwordless ECDH Room Create / Invite Join Flow
 // ==========================================================================
 
 function ensureSocketConnected() {
@@ -1143,30 +1323,36 @@ function emitWithTimeout(eventName, payload) {
     });
 }
 
-async function attemptJoinWithSalt(nickname, effectiveSecret, isInviteJoin, allowSaltRetry = true) {
+async function attemptEnterRoom(nickname, isInviteJoin, hostPin, allowSaltRetry = true) {
     const info = await fetchRoomInfo();
     if (!info || !info.roomSalt) {
         throw new Error('Sunucudan oda bilgisi alınamadı.');
     }
 
-    joinBtn.textContent = 'Anahtar türetiliyor...';
-    const sessionMaterial = await CryptoService.deriveSessionMaterial(effectiveSecret, info.roomSalt);
+    joinBtn.textContent = 'ECDH anahtarı üretiliyor...';
+    const publicKey = await CryptoService.initLocalIdentity();
 
     joinBtn.textContent = 'Bağlanılıyor...';
     await ensureSocketConnected();
 
-    const eventName = isInviteJoin ? 'join_room_with_invite' : 'join_room';
+    const eventName = isInviteJoin ? 'join_with_invite' : 'create_room';
     const payload = isInviteJoin
-        ? { token: pendingInviteToken, nickname, authVerifier: sessionMaterial.authVerifier, roomSalt: info.roomSalt }
-        : { nickname, authVerifier: sessionMaterial.authVerifier, roomSalt: info.roomSalt };
+        ? { token: pendingInviteToken, nickname, publicKey, roomSalt: info.roomSalt }
+        : {
+            nickname,
+            publicKey,
+            roomSalt: info.roomSalt,
+            hostPin: hostPin || undefined,
+            hostKey: pendingHostKey || undefined,
+        };
 
     const response = await emitWithTimeout(eventName, payload);
 
     if (response && !response.success && response.code === 'STALE_SALT' && allowSaltRetry) {
-        return attemptJoinWithSalt(nickname, effectiveSecret, isInviteJoin, false);
+        return attemptEnterRoom(nickname, isInviteJoin, hostPin, false);
     }
 
-    return { response, sessionMaterial };
+    return response;
 }
 
 loginForm.addEventListener('submit', async (e) => {
@@ -1186,13 +1372,10 @@ loginForm.addEventListener('submit', async (e) => {
     }
 
     const isInviteJoin = Boolean(pendingInviteToken);
-    const effectiveSecret = (isInviteJoin && pendingInviteSecret)
-        ? pendingInviteSecret
-        : roomSecretInput.value.trim();
-
-    if (!effectiveSecret) {
-        showToast('Lütfen oda parolasını girin.');
-        roomSecretInput.focus();
+    const hostPin = hostPinInput.value.trim();
+    if (!isInviteJoin && !pendingHostKey && serverInfo.requiresHostAuth && !hostPin) {
+        showToast('Lütfen Termux ekranındaki 6 haneli Sahip Kodunu girin.');
+        hostPinInput.focus();
         return;
     }
 
@@ -1200,9 +1383,10 @@ loginForm.addEventListener('submit', async (e) => {
     joinBtn.disabled = true;
 
     try {
-        const { response, sessionMaterial } = await attemptJoinWithSalt(nickname, effectiveSecret, isInviteJoin);
+        const response = await attemptEnterRoom(nickname, isInviteJoin, hostPin);
 
         if (!response || !response.success) {
+            CryptoService.clearKey();
             showToast(response?.error || 'Odaya katılınamadı.');
             if (
                 response?.code === 'INVITE_USED' ||
@@ -1212,44 +1396,54 @@ loginForm.addEventListener('submit', async (e) => {
                 response?.code === 'INVALID_INVITE'
             ) {
                 pendingInviteToken = null;
-                pendingInviteSecret = null;
+            }
+            if (response?.code === 'INVALID_HOST_AUTH') {
+                pendingHostKey = null;
             }
             isJoining = false;
             await fetchRoomInfo();
             return;
         }
 
-        CryptoService.activateSession(sessionMaterial);
-        activeRoomSecret = effectiveSecret;
+        let completedSession = null;
+        if (response.peer && response.peer.publicKey) {
+            try {
+                completedSession = await CryptoService.completePeerHandshake(response.peer.publicKey, response.roomSalt);
+            } catch (handshakeErr) {
+                socket.emit('quit_room');
+                throw handshakeErr;
+            }
+        }
+
         isJoined = true;
         isJoining = false;
         mySocketId = response.socketId;
         myNickname = response.nickname || nickname;
+        activeRoomSalt = response.roomSalt;
+        activeHostSessionToken = response.hostSessionToken || null;
         pendingInviteToken = null;
-        pendingInviteSecret = null;
-        roomSecretInput.value = '';
+        latestInviteUrl = null;
+        hostPinInput.value = '';
 
         loginOverlay.classList.add('hidden');
-        fingerprintText.textContent = CryptoService.getFingerprint();
-        fingerprintChip.classList.remove('hidden');
-        setComposerEnabled(true);
-
+        shutdownBtn.classList.toggle('hidden', !(serverInfo.canShutdown || response.canShutdown));
         chatContainer.replaceChildren();
         resetGroupTracking();
-        updateRoomStatusFromParticipants(response.participants);
+        updateTunnelUI();
 
-        if (Array.isArray(response.messages) && response.messages.length > 0) {
-            await loadHistory(response.messages);
-        } else if ((response.participants || []).length < 2) {
-            renderEmptyRoomCard();
+        if (completedSession) {
+            updateRoomStatusFromParticipants(response.participants);
+            addSystemMessage(`ECDH (P-256) şifreleme kuruldu — Güvenlik kodu: ${completedSession.fingerprint} (karşı tarafla doğrulayın).`);
+            messageInput.focus();
         } else {
-            addSystemMessage('Uçtan uca şifreli oturum hazır.');
+            updateRoomStatusFromParticipants(response.participants);
+            renderEmptyRoomCard();
         }
 
         await notificationManager.requestPermissions();
-        messageInput.focus();
     } catch (err) {
-        console.error('Join failed:', err);
+        console.error('Enter room failed:', err);
+        CryptoService.clearKey();
         isJoining = false;
         showToast(err.message || 'Odaya bağlanılamadı.');
         await fetchRoomInfo();
@@ -1275,7 +1469,6 @@ setInterval(() => {
 
 window.addEventListener('beforeunload', () => {
     CryptoService.clearKey();
-    activeRoomSecret = null;
     if (socket.connected) {
         socket.disconnect();
     }

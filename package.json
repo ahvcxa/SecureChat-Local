@@ -1,7 +1,7 @@
 {
   "name": "securechat-local",
-  "version": "2.0.0",
-  "description": "Zero-knowledge, end-to-end encrypted (E2EE) private 2-user chat for Windows and Linux. Runs natively with auto-shutdown and zero background Docker services.",
+  "version": "2.2.0",
+  "description": "Passwordless ECDH (P-256) end-to-end encrypted 2-user chat for Windows, Linux, and Android Termux with ephemeral HTTPS tunneling, USB phone bridge, and zero background Docker services.",
   "main": "server.js",
   "engines": {
     "node": ">=18.18.0"
@@ -9,18 +9,20 @@
   "scripts": {
     "start": "node server.js",
     "app": "node scripts/launch.js",
+    "app:tunnel": "node scripts/launch.js --tunnel",
     "app:lan": "node scripts/launch.js --lan",
-    "lint:syntax": "node --check server.js store.js db.js cleanup.js scripts/launch.js public/crypto.js public/chat.js",
+    "app:phone": "node scripts/phone-bridge.js",
+    "lint:syntax": "node --check server.js store.js db.js cleanup.js tunnel.js scripts/launch.js scripts/phone-bridge.js public/crypto.js public/chat.js",
     "test": "node --test"
   },
   "keywords": [
     "e2ee",
+    "ecdh",
     "chat",
     "encryption",
     "zero-knowledge",
     "socket.io",
     "aes-gcm",
-    "pbkdf2",
     "hkdf",
     "web-crypto"
   ],

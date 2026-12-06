@@ -1,10 +1,15 @@
 /* ==========================================================================
-   SecureChat Local — Warm Paper & Ink Theme
-   Archival Washi Paper & Prussian Fountain-Pen Ink (Light + Dark)
+   SecureChat Local — Multi-Theme Editorial System (v2.1)
+   Themes:
+     1. paper    — Warm Paper & Prussian Ink (Light)
+     2. charcoal — Warm Charcoal & Chalk (Dark)
+     3. uranium  — Uranyumlu Fıstık Yeşili (Radioactive Pistachio Obsidian)
+     4. void     — Zifiri Karanlık (Pure #000000 OLED Pitch Black)
    Zero external fonts, flat specificity, WCAG AA contrast >= 4.5:1
    ========================================================================== */
 
-:root {
+:root,
+[data-theme="paper"] {
     --bg-canvas: #f6f4ef;
     --bg-surface: #fcfbfa;
     --bg-subtle: #ede9e0;
@@ -22,6 +27,7 @@
     --accent-text: #1f4e5f;
     --accent-soft: #e3ecef;
     --accent-ink: #faf9f5;
+    --bubble-sent-border: transparent;
 
     --status-ok: #266449;
     --status-ok-solid: #1f5c41;
@@ -45,7 +51,7 @@
     --transition-fast: 140ms ease;
 }
 
-[data-theme="dark"] {
+[data-theme="charcoal"] {
     --bg-canvas: #141412;
     --bg-surface: #1b1a18;
     --bg-subtle: #252420;
@@ -63,6 +69,7 @@
     --accent-text: #7ac0d2;
     --accent-soft: #1d2d33;
     --accent-ink: #f6f4ef;
+    --bubble-sent-border: transparent;
 
     --status-ok: #59b88b;
     --status-ok-solid: #1f6f4c;
@@ -73,6 +80,68 @@
     --status-danger-solid: #b2372b;
     --status-danger-hover: #962d23;
     --status-danger-bg: #351f1d;
+}
+
+[data-theme="uranium"] {
+    --bg-canvas: #0a1008;
+    --bg-surface: #111a0e;
+    --bg-subtle: #192614;
+    --bg-hover: #23351c;
+
+    --ink-primary: #eaf7e2;
+    --ink-secondary: #a9c99b;
+    --ink-tertiary: #94b885;
+
+    --border-hairline: #283f1f;
+    --border-strong: #4f7d3c;
+
+    --accent: #9be838;
+    --accent-hover: #89d629;
+    --accent-text: #b2ff52;
+    --accent-soft: #1b2e13;
+    --accent-ink: #091205;
+    --bubble-sent-border: transparent;
+
+    --status-ok: #b2ff52;
+    --status-ok-solid: #2f6e1c;
+    --status-ok-bg: #192e12;
+    --status-warn: #e9c44c;
+    --status-warn-bg: #2e2812;
+    --status-danger: #ff8b7d;
+    --status-danger-solid: #b53429;
+    --status-danger-hover: #962920;
+    --status-danger-bg: #331917;
+}
+
+[data-theme="void"] {
+    --bg-canvas: #000000;
+    --bg-surface: #070707;
+    --bg-subtle: #111111;
+    --bg-hover: #1b1b1b;
+
+    --ink-primary: #f5f5f5;
+    --ink-secondary: #a8a8a8;
+    --ink-tertiary: #949494;
+
+    --border-hairline: #262626;
+    --border-strong: #606060;
+
+    --accent: #1f2429;
+    --accent-hover: #2b3239;
+    --accent-text: #e6e8eb;
+    --accent-soft: #141414;
+    --accent-ink: #f5f5f5;
+    --bubble-sent-border: #606870;
+
+    --status-ok: #68d391;
+    --status-ok-solid: #1e6b47;
+    --status-ok-bg: #102419;
+    --status-warn: #ecc94b;
+    --status-warn-bg: #26200d;
+    --status-danger: #f28b82;
+    --status-danger-solid: #b03227;
+    --status-danger-hover: #91271e;
+    --status-danger-bg: #2b1312;
 }
 
 *,
@@ -121,7 +190,7 @@ textarea:focus-visible {
 .app-shell {
     position: relative;
     width: 100%;
-    max-width: 840px;
+    max-width: 860px;
     height: 100dvh;
     margin: 0 auto;
     background-color: var(--bg-surface);
@@ -145,7 +214,7 @@ textarea:focus-visible {
     border-bottom: 1px solid var(--border-hairline);
     background-color: var(--bg-surface);
     flex-shrink: 0;
-    z-index: 10;
+    z-index: 20;
 }
 
 .brand-group {
@@ -171,7 +240,7 @@ textarea:focus-visible {
 .brand-meta {
     display: flex;
     align-items: center;
-    gap: 0.5rem;
+    gap: 0.45rem;
     flex-wrap: wrap;
     min-width: 0;
 }
@@ -251,6 +320,7 @@ textarea:focus-visible {
 }
 
 .header-actions {
+    position: relative;
     display: flex;
     align-items: center;
     gap: 0.4rem;
@@ -264,11 +334,11 @@ textarea:focus-visible {
     height: 32px;
     padding: 0 0.75rem;
     border-radius: var(--radius-pill);
-    border: 1px solid var(--accent);
+    border: 1px solid var(--bubble-sent-border);
     background-color: var(--accent);
     color: var(--accent-ink);
     font-size: 0.8rem;
-    font-weight: 550;
+    font-weight: 600;
     cursor: pointer;
     transition: background-color var(--transition-fast), border-color var(--transition-fast);
     white-space: nowrap;
@@ -276,14 +346,35 @@ textarea:focus-visible {
 
 .btn-pill:hover:not(:disabled) {
     background-color: var(--accent-hover);
-    border-color: var(--accent-hover);
+}
+
+.btn-pill--ghost {
+    border: 1px solid var(--border-strong);
+    background-color: var(--bg-surface);
+    color: var(--ink-primary);
+    font-weight: 550;
+}
+
+.btn-pill--ghost:hover:not(:disabled) {
+    background-color: var(--bg-subtle);
+}
+
+.btn-pill--ghost.is-tunnel-live {
+    border-color: var(--status-ok);
+    background-color: var(--status-ok-bg);
+    color: var(--status-ok);
+}
+
+.btn-pill:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
 }
 
 .btn-icon {
     width: 32px;
     height: 32px;
     border-radius: var(--radius-sm);
-    border: 1px solid var(--border-hairline);
+    border: 1px solid var(--border-strong);
     background-color: transparent;
     color: var(--ink-secondary);
     display: inline-flex;
@@ -315,6 +406,93 @@ textarea:focus-visible {
     color: var(--status-danger);
     border-color: var(--status-danger);
     background-color: var(--status-danger-bg);
+}
+
+/* ==========================================================================
+   Theme Switcher Popover
+   ========================================================================== */
+
+.theme-picker-wrap {
+    position: relative;
+}
+
+.theme-menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    width: 224px;
+    padding: 0.35rem;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    background-color: var(--bg-surface);
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+    z-index: 70;
+}
+
+.theme-option {
+    width: 100%;
+    padding: 0.5rem 0.65rem;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--ink-primary);
+    font-size: 0.84rem;
+    text-align: left;
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    cursor: pointer;
+    transition: background-color var(--transition-fast), border-color var(--transition-fast);
+}
+
+.theme-option:hover {
+    background-color: var(--bg-subtle);
+}
+
+.theme-option.is-selected {
+    background-color: var(--accent-soft);
+    border-color: var(--border-strong);
+    font-weight: 600;
+}
+
+.theme-swatch {
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    border: 1px solid var(--border-strong);
+    flex-shrink: 0;
+    position: relative;
+    overflow: hidden;
+}
+
+.theme-swatch--paper {
+    background: linear-gradient(135deg, #f6f4ef 50%, #1f4e5f 50%);
+}
+
+.theme-swatch--charcoal {
+    background: linear-gradient(135deg, #1b1a18 50%, #7ac0d2 50%);
+}
+
+.theme-swatch--uranium {
+    background: linear-gradient(135deg, #0a1008 45%, #9be838 55%);
+}
+
+.theme-swatch--void {
+    background: linear-gradient(135deg, #000000 55%, #f5f5f5 55%);
+}
+
+.theme-check {
+    margin-left: auto;
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    color: var(--accent-text);
+    opacity: 0;
+}
+
+.theme-option.is-selected .theme-check {
+    opacity: 1;
 }
 
 /* ==========================================================================
@@ -409,12 +587,12 @@ textarea:focus-visible {
 .entry-subtitle {
     font-size: 0.88rem;
     color: var(--ink-secondary);
-    margin-bottom: 1.5rem;
+    margin-bottom: 1.35rem;
     line-height: 1.5;
 }
 
 .context-warning {
-    margin-bottom: 1.25rem;
+    margin-bottom: 1.15rem;
     padding: 0.75rem 0.9rem;
     border-radius: var(--radius-md);
     border: 1px solid var(--status-danger);
@@ -422,6 +600,42 @@ textarea:focus-visible {
     color: var(--status-danger);
     font-size: 0.82rem;
     line-height: 1.45;
+}
+
+.tunnel-banner {
+    margin-bottom: 1.15rem;
+    padding: 0.55rem 0.75rem;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-hairline);
+    background-color: var(--bg-canvas);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.65rem;
+    font-size: 0.8rem;
+    color: var(--ink-secondary);
+}
+
+.tunnel-banner .btn-secondary {
+    height: 32px;
+    padding: 0 0.75rem;
+    font-size: 0.78rem;
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+
+.tunnel-banner.is-live {
+    border-color: var(--status-ok);
+    background-color: var(--status-ok-bg);
+    color: var(--status-ok);
+}
+
+.tunnel-banner-url {
+    font-family: var(--font-mono);
+    font-size: 0.74rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .field-group {
@@ -441,29 +655,6 @@ textarea:focus-visible {
     color: var(--ink-primary);
 }
 
-.link-btn {
-    border: none;
-    background: none;
-    padding: 0.1rem 0.25rem;
-    border-radius: var(--radius-sm);
-    font-size: 0.78rem;
-    font-weight: 550;
-    color: var(--accent-text);
-    cursor: pointer;
-    text-decoration: underline;
-    text-underline-offset: 2px;
-}
-
-.link-btn:hover {
-    color: var(--ink-primary);
-}
-
-.input-wrap {
-    position: relative;
-    display: flex;
-    align-items: center;
-}
-
 .text-input {
     width: 100%;
     height: 42px;
@@ -476,10 +667,6 @@ textarea:focus-visible {
     transition: border-color var(--transition-fast), background-color var(--transition-fast);
 }
 
-.text-input.has-action {
-    padding-right: 2.6rem;
-}
-
 .text-input::placeholder {
     color: var(--ink-tertiary);
 }
@@ -489,31 +676,11 @@ textarea:focus-visible {
     background-color: var(--bg-surface);
 }
 
-.input-action-btn {
-    position: absolute;
-    right: 6px;
-    width: 30px;
-    height: 30px;
-    border: none;
-    border-radius: var(--radius-sm);
-    background: transparent;
-    color: var(--ink-secondary);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-}
-
-.input-action-btn:hover {
-    background-color: var(--bg-subtle);
-    color: var(--ink-primary);
-}
-
 .btn-primary {
     width: 100%;
     height: 44px;
-    margin-top: 0.4rem;
-    border: 1px solid var(--accent);
+    margin-top: 0.35rem;
+    border: 1px solid var(--bubble-sent-border);
     border-radius: var(--radius-md);
     background-color: var(--accent);
     color: var(--accent-ink);
@@ -555,6 +722,11 @@ textarea:focus-visible {
 
 .btn-secondary:hover:not(:disabled) {
     background-color: var(--bg-subtle);
+}
+
+.btn-secondary:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
 }
 
 .btn-danger {
@@ -618,7 +790,7 @@ textarea:focus-visible {
     margin: auto 0;
     align-self: center;
     width: 100%;
-    max-width: 440px;
+    max-width: 470px;
     padding: 1.5rem;
     border: 1px dashed var(--border-strong);
     border-radius: var(--radius-lg);
@@ -637,20 +809,33 @@ textarea:focus-visible {
     font-size: 0.85rem;
     color: var(--ink-secondary);
     margin-bottom: 1rem;
+    line-height: 1.5;
+}
+
+.empty-room-url {
+    margin-bottom: 1rem;
+    padding: 0.45rem 0.7rem;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-hairline);
+    background-color: var(--bg-surface);
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    color: var(--accent-text);
+    word-break: break-all;
 }
 
 .empty-room-actions {
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 0.5rem;
+    gap: 0.55rem;
     flex-wrap: wrap;
 }
 
 .system-note {
     align-self: center;
-    max-width: 90%;
-    padding: 0.25rem 0.75rem;
+    max-width: 92%;
+    padding: 0.28rem 0.78rem;
     border-radius: var(--radius-pill);
     border: 1px solid var(--border-hairline);
     background-color: var(--bg-canvas);
@@ -711,6 +896,7 @@ textarea:focus-visible {
 .message-group.sent .message-bubble {
     background-color: var(--accent);
     color: var(--accent-ink);
+    border: 1px solid var(--bubble-sent-border);
     border-bottom-right-radius: 4px;
 }
 
@@ -780,22 +966,6 @@ textarea:focus-visible {
     display: none;
 }
 
-.icon-sun {
-    display: none;
-}
-
-.icon-moon {
-    display: block;
-}
-
-[data-theme="dark"] .icon-sun {
-    display: block;
-}
-
-[data-theme="dark"] .icon-moon {
-    display: none;
-}
-
 /* ==========================================================================
    Composer & Popovers
    ========================================================================== */
@@ -844,7 +1014,7 @@ textarea:focus-visible {
 .btn-send {
     height: 42px;
     padding: 0 1rem;
-    border: 1px solid var(--accent);
+    border: 1px solid var(--bubble-sent-border);
     border-radius: var(--radius-md);
     background-color: var(--accent);
     color: var(--accent-ink);
@@ -977,7 +1147,7 @@ textarea:focus-visible {
 .modal-backdrop {
     position: absolute;
     inset: 0;
-    background-color: rgba(20, 20, 18, 0.55);
+    background-color: rgba(0, 0, 0, 0.65);
     display: flex;
     align-items: center;
     justify-content: center;

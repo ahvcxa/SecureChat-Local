@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="tr">
+<html lang="tr" data-theme="paper">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -26,11 +26,11 @@
         <!-- Localhost Server Shutdown Modal -->
         <div id="shutdownModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="shutdownTitle">
             <div class="modal-card">
-                <h3 id="shutdownTitle">Yerel sunucu kapatılsın mı?</h3>
-                <p>Bellekteki tüm şifreli mesajlar temizlenir ve arka planda çalışan hiçbir süreç kalmadan uygulama sonlandırılır.</p>
+                <h3 id="shutdownTitle">Sunucu ve tünel kapatılsın mı?</h3>
+                <p>Bellekteki tüm şifreli mesajlar temizlenir, aktif HTTPS tüneli durdurulur ve arka planda çalışan hiçbir süreç kalmaz.</p>
                 <div class="modal-actions">
                     <button type="button" id="shutdownCancel" class="btn-secondary">Vazgeç</button>
-                    <button type="button" id="shutdownConfirm" class="btn-danger">Sunucuyu Kapat</button>
+                    <button type="button" id="shutdownConfirm" class="btn-danger">Tamamen Kapat</button>
                 </div>
             </div>
         </div>
@@ -46,22 +46,52 @@
                         </svg>
                         SecureChat Local
                     </span>
-                    <button type="button" id="entryThemeBtn" class="btn-icon" title="Açık / koyu tema değiştir" aria-label="Tema değiştir">
-                        <svg class="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-                        </svg>
-                        <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                            <circle cx="12" cy="12" r="4" stroke="currentColor" stroke-width="2"/>
-                            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
-                        </svg>
-                    </button>
+
+                    <div class="theme-picker-wrap">
+                        <button type="button" id="entryThemeBtn" class="btn-icon" title="Tema seç" aria-label="Tema seç" aria-haspopup="menu" aria-expanded="false">
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                                <circle cx="13.5" cy="6.5" r="1.2" fill="currentColor"/>
+                                <circle cx="17.5" cy="10.5" r="1.2" fill="currentColor"/>
+                                <circle cx="8.5" cy="7.5" r="1.2" fill="currentColor"/>
+                                <circle cx="6.5" cy="12.5" r="1.2" fill="currentColor"/>
+                                <path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.9 0 1.6-.7 1.6-1.6 0-.4-.2-.8-.4-1.1-.3-.3-.4-.7-.4-1.1 0-.9.7-1.6 1.6-1.6H16c3.3 0 6-2.7 6-6 0-4.9-4.5-8.6-10-8.6z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                            </svg>
+                        </button>
+                        <div id="entryThemeMenu" class="theme-menu hidden" role="menu" aria-label="Tema seçimi">
+                            <button type="button" class="theme-option" data-theme-choice="paper" role="menuitemradio" aria-checked="false">
+                                <span class="theme-swatch theme-swatch--paper" aria-hidden="true"></span>
+                                <span>Warm Paper</span>
+                                <span class="theme-check">✓</span>
+                            </button>
+                            <button type="button" class="theme-option" data-theme-choice="charcoal" role="menuitemradio" aria-checked="false">
+                                <span class="theme-swatch theme-swatch--charcoal" aria-hidden="true"></span>
+                                <span>Warm Charcoal</span>
+                                <span class="theme-check">✓</span>
+                            </button>
+                            <button type="button" class="theme-option" data-theme-choice="uranium" role="menuitemradio" aria-checked="false">
+                                <span class="theme-swatch theme-swatch--uranium" aria-hidden="true"></span>
+                                <span>Uranyumlu Fıstık Yeşili</span>
+                                <span class="theme-check">✓</span>
+                            </button>
+                            <button type="button" class="theme-option" data-theme-choice="void" role="menuitemradio" aria-checked="false">
+                                <span class="theme-swatch theme-swatch--void" aria-hidden="true"></span>
+                                <span>Zifiri Karanlık</span>
+                                <span class="theme-check">✓</span>
+                            </button>
+                        </div>
+                    </div>
                 </div>
 
                 <h2 id="loginHeading">Yeni Şifreli Oda Kur</h2>
-                <p id="loginSubtitle" class="entry-subtitle">İki kişilik uçtan uca şifreli sohbet. Parola yalnızca tarayıcıda anahtar türetmek için kullanılır.</p>
+                <p id="loginSubtitle" class="entry-subtitle">Parolasız tek kullanımlık davet linki ve tarayıcılar arası canlı ECDH (P-256) şifreleme.</p>
 
                 <div id="cryptoWarning" class="context-warning hidden" role="alert">
-                    Bu adres güvenli bağlam (localhost veya HTTPS) olmadığı için tarayıcı Web Crypto API'yi engelledi. Uygulamayı <strong>http://localhost</strong> veya HTTPS üzerinden açın.
+                    Bu adres güvenli bağlam (localhost veya HTTPS) olmadığı için tarayıcı Web Crypto API'yi engelledi. Uygulamayı <strong>localhost</strong> veya uzak <strong>HTTPS</strong> tüneli üzerinden açın.
+                </div>
+
+                <div id="entryTunnelBanner" class="tunnel-banner hidden">
+                    <span id="entryTunnelText" class="tunnel-banner-url">Yalnızca yerel erişim</span>
+                    <button type="button" id="entryTunnelBtn" class="btn-secondary">Uzak Link Aç</button>
                 </div>
 
                 <form id="loginForm" novalidate>
@@ -80,34 +110,26 @@
                         >
                     </div>
 
-                    <div class="field-group" id="roomSecretGroup">
+                    <div class="field-group hidden" id="hostPinGroup">
                         <div class="field-label-row">
-                            <label for="roomSecretInput" class="field-label">Oda Parolası</label>
-                            <button type="button" id="generateSecretBtn" class="link-btn">Rastgele üret</button>
+                            <label for="hostPinInput" class="field-label">Sunucu Sahip Kodu (PIN)</label>
                         </div>
-                        <div class="input-wrap">
-                            <input
-                                type="password"
-                                id="roomSecretInput"
-                                class="text-input has-action"
-                                placeholder="Ortak gizli parola..."
-                                autocomplete="new-password"
-                                required
-                            >
-                            <button type="button" id="toggleSecretBtn" class="input-action-btn" title="Parolayı göster / gizle" aria-label="Parolayı göster veya gizle">
-                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                                    <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-                                    <circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="2"/>
-                                </svg>
-                            </button>
-                        </div>
+                        <input
+                            type="text"
+                            id="hostPinInput"
+                            class="text-input"
+                            placeholder="Termux ekranındaki 6 haneli kod (örn. 482-915)"
+                            inputmode="numeric"
+                            maxlength="10"
+                            autocomplete="one-time-code"
+                        >
                     </div>
 
-                    <button type="submit" id="joinBtn" class="btn-primary">Odayı Başlat</button>
+                    <button type="submit" id="joinBtn" class="btn-primary">Şifreli Oda Oluştur</button>
                 </form>
 
                 <p class="entry-footer-note">
-                    Sıfır disk kaydı: Mesajlar yalnızca RAM içinde şifreli tutulur; oda boşaldığında veya tüm pencereler kapandığında otomatik silinir.
+                    Linkte şifre bulunmaz: İki uç bağlandığında tarayıcılar geçici ECDH anahtarı türetir ve üst bardaki güvenlik koduyla (SAS) doğrular. Mesajlar diske yazılmaz.
                 </p>
             </div>
         </section>
@@ -127,7 +149,7 @@
                         <span class="status-dot" aria-hidden="true"></span>
                         <span id="statusText">Bağlı değil</span>
                     </span>
-                    <span id="fingerprintChip" class="fingerprint-chip hidden" title="Anahtar doğrulama kodu — karşı tarafla aynıysa E2EE anahtarı eşleşmiştir">
+                    <span id="fingerprintChip" class="fingerprint-chip hidden" title="ECDH güvenlik kodu (SAS) — karşı tarafla aynıysa bağlantı doğrulanmıştır">
                         <svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true">
                             <rect x="4" y="11" width="16" height="10" rx="2" stroke="currentColor" stroke-width="2"/>
                             <path d="M8 11V7a4 4 0 0 1 8 0v4" stroke="currentColor" stroke-width="2"/>
@@ -138,7 +160,16 @@
             </div>
 
             <div class="header-actions">
-                <button type="button" id="copyInviteBtn" class="btn-pill hidden" title="Tek kullanımlık sıfır-bilgi davet bağlantısı kopyala">
+                <button type="button" id="headerTunnelBtn" class="btn-pill btn-pill--ghost hidden" title="Telefon ve başka lokasyonlardan erişim için HTTPS tünelini aç/kapat">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                        <circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="2"/>
+                        <line x1="2" y1="12" x2="22" y2="12" stroke="currentColor" stroke-width="2"/>
+                        <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" stroke="currentColor" stroke-width="2"/>
+                    </svg>
+                    <span id="headerTunnelLabel" class="btn-pill-label">Uzak Link</span>
+                </button>
+
+                <button type="button" id="copyInviteBtn" class="btn-pill hidden" title="Parolasız tek kullanımlık davet bağlantısını kopyala">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
                         <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
                         <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
@@ -158,17 +189,41 @@
                     </svg>
                 </button>
 
-                <button type="button" id="themeBtn" class="btn-icon" title="Açık / koyu tema değiştir" aria-label="Tema değiştir">
-                    <svg class="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                        <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-                    </svg>
-                    <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                        <circle cx="12" cy="12" r="4" stroke="currentColor" stroke-width="2"/>
-                        <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
-                    </svg>
-                </button>
+                <div class="theme-picker-wrap">
+                    <button type="button" id="themeBtn" class="btn-icon" title="Tema seç" aria-label="Tema seç" aria-haspopup="menu" aria-expanded="false">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                            <circle cx="13.5" cy="6.5" r="1.2" fill="currentColor"/>
+                            <circle cx="17.5" cy="10.5" r="1.2" fill="currentColor"/>
+                            <circle cx="8.5" cy="7.5" r="1.2" fill="currentColor"/>
+                            <circle cx="6.5" cy="12.5" r="1.2" fill="currentColor"/>
+                            <path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.9 0 1.6-.7 1.6-1.6 0-.4-.2-.8-.4-1.1-.3-.3-.4-.7-.4-1.1 0-.9.7-1.6 1.6-1.6H16c3.3 0 6-2.7 6-6 0-4.9-4.5-8.6-10-8.6z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                        </svg>
+                    </button>
+                    <div id="headerThemeMenu" class="theme-menu hidden" role="menu" aria-label="Tema seçimi">
+                        <button type="button" class="theme-option" data-theme-choice="paper" role="menuitemradio" aria-checked="false">
+                            <span class="theme-swatch theme-swatch--paper" aria-hidden="true"></span>
+                            <span>Warm Paper</span>
+                            <span class="theme-check">✓</span>
+                        </button>
+                        <button type="button" class="theme-option" data-theme-choice="charcoal" role="menuitemradio" aria-checked="false">
+                            <span class="theme-swatch theme-swatch--charcoal" aria-hidden="true"></span>
+                            <span>Warm Charcoal</span>
+                            <span class="theme-check">✓</span>
+                        </button>
+                        <button type="button" class="theme-option" data-theme-choice="uranium" role="menuitemradio" aria-checked="false">
+                            <span class="theme-swatch theme-swatch--uranium" aria-hidden="true"></span>
+                            <span>Uranyumlu Fıstık Yeşili</span>
+                            <span class="theme-check">✓</span>
+                        </button>
+                        <button type="button" class="theme-option" data-theme-choice="void" role="menuitemradio" aria-checked="false">
+                            <span class="theme-swatch theme-swatch--void" aria-hidden="true"></span>
+                            <span>Zifiri Karanlık</span>
+                            <span class="theme-check">✓</span>
+                        </button>
+                    </div>
+                </div>
 
-                <button type="button" id="shutdownBtn" class="btn-icon btn-icon--danger hidden" title="Yerel sunucuyu ve uygulamayı tamamen kapat" aria-label="Sunucuyu kapat">
+                <button type="button" id="shutdownBtn" class="btn-icon btn-icon--danger hidden" title="Sunucuyu ve aktif tüneli tamamen kapat" aria-label="Sunucuyu kapat">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
                         <path d="M18.36 6.64a9 9 0 1 1-12.73 0" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
                         <line x1="12" y1="2" x2="12" y2="12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
@@ -231,7 +286,7 @@
             <textarea
                 id="messageInput"
                 class="composer-input"
-                placeholder="Şifreli mesaj yazın..."
+                placeholder="Karşı taraf katıldığında ECDH şifreleme otomatik kurulacak..."
                 rows="1"
                 maxlength="16000"
                 disabled

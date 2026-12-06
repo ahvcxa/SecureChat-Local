@@ -1,17 +1,18 @@
 /**
  * server.js
- * Express + Socket.io Server for SecureChat Local
+ * Express + Socket.io Server for SecureChat Local (v2.1)
  *
  * Security & Lifecycle Architecture:
- * - Zero-knowledge room authentication: clients derive an authVerifier via PBKDF2+HKDF
- *   from (roomPassword, roomSalt); the server stores only SHA-256(authVerifier) and never
- *   receives plaintext room passwords, decryption keys, or SAS fingerprints.
- * - Zero-disk ephemeral storage: all encrypted messages live strictly in RAM and are wiped
- *   when the room empties or the server shuts down.
- * - Defense-in-depth local boundary: strict Origin/Host checks (blocks CSWSH and DNS
- *   rebinding), proxy-aware localhost shutdown checks, IP-scoped auth rate limiting.
- * - Cross-platform auto-shutdown: supports graceful exit on SIGINT/SIGTERM, explicit
- *   localhost-only shutdown, and automatic exit after the last browser tab closes.
+ * - Passwordless One-Click Invites + True ECDH (P-256): invite links carry ONLY a
+ *   single-use 256-bit opaque token (`?invite=<token>`) with zero password or key material
+ *   in the URL. Peers generate ephemeral non-extractable ECDH P-256 keypairs in browser
+ *   memory, exchange validated 65-byte public keys through the server, and derive shared
+ *   AES-256-GCM keys + MITM-detecting SAS fingerprints with Perfect Forward Secrecy.
+ * - Remote HTTPS Tunnel + USB Server-Phone Bridge: dynamically whitelists the active
+ *   tunnel's exact public hostname (`allowedPublicHost`) while keeping privileged host
+ *   controls (`/api/shutdown`, `/api/tunnel/*`, room creation) strictly direct-localhost.
+ * - Zero-Disk & Zero-Daemon Lifecycle: encrypted messages exist only in RAM; closing the
+ *   last window or stopping the server unconditionally kills any active HTTPS tunnel.
  */
 
 'use strict';
@@ -26,6 +27,7 @@ const path = require('path');
 const { Server } = require('socket.io');
 const { createMessageStore } = require('./store.js');
 const { startCleanupJob } = require('./cleanup.js');
+const { createTunnelManager } = require('./tunnel.js');
 
 const CHAT_ROOM = 'secure_chat_room';
 const MAX_ROOM_USERS = 2;
@@ -33,18 +35,33 @@ const INVITE_TTL_MS = 5 * 60 * 1000;
 const DELETE_ALL_REQUEST_TTL_MS = 2 * 60 * 1000;
 const MAX_PAYLOAD_BYTES = 256 * 1024;
 const MAX_CIPHERTEXT_CHARS = 180 * 1024;
-const AUTH_VERIFIER_RE = /^[A-Za-z0-9_-]{32,128}$/;
 const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const BASE64URL_RE = /^[A-Za-z0-9_-]{80,100}$/;
 const LOOPBACK_HOST_RE = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i;
 
 const RATE_LIMITS = {
-    auth: { max: 10, windowMs: 60_000, scope: 'ip' },
-    invite: { max: 10, windowMs: 60_000, scope: 'ip' },
+    auth: { max: 12, windowMs: 60_000, scope: 'ip' },
+    hostAuth: { max: 5, windowMs: 5 * 60_000, scope: 'ip' },
+    invite: { max: 12, windowMs: 60_000, scope: 'ip' },
     message: { max: 40, windowMs: 10_000, scope: 'socket' },
 };
+const MAX_GLOBAL_PIN_FAILURES = 10;
 
-function hashVerifier(verifier) {
-    return crypto.createHash('sha256').update(verifier, 'utf8').digest();
+function generateHostPin() {
+    return String(crypto.randomInt(100000, 1000000));
+}
+
+function formatHostPin(pin) {
+    return `${pin.slice(0, 3)}-${pin.slice(3, 6)}`;
+}
+
+function normalizeHostPin(raw) {
+    if (typeof raw !== 'string') return '';
+    return raw.replace(/[\s-]+/g, '').trim();
+}
+
+function hashToken(value) {
+    return crypto.createHash('sha256').update(value, 'utf8').digest();
 }
 
 function constantTimeDigestEquals(a, b) {
@@ -70,6 +87,48 @@ function normalizeNickname(nickname) {
     return sanitizeNickname(nickname).toLowerCase();
 }
 
+// Standard ASN.1 SPKI header for uncompressed NIST P-256 public key (65 raw bytes)
+const P256_SPKI_PREFIX = Buffer.from('3059301306072a8648ce3d020106082a8648ce3d030107034200', 'hex');
+
+function validateEcdhPublicKey(rawKey) {
+    if (typeof rawKey !== 'string' || !BASE64URL_RE.test(rawKey)) {
+        return false;
+    }
+    try {
+        const bytes = Buffer.from(rawKey, 'base64url');
+        if (bytes.length !== 65 || bytes[0] !== 0x04) {
+            return false;
+        }
+        // Native OpenSSL verification guarantees point lies on NIST P-256 curve
+        crypto.createPublicKey({
+            key: Buffer.concat([P256_SPKI_PREFIX, bytes]),
+            format: 'der',
+            type: 'spki',
+        });
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function parsePublicUrlOption(rawUrl) {
+    if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) {
+        return { url: null, host: null };
+    }
+    try {
+        const parsed = new URL(rawUrl.trim());
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+            return { url: null, host: null };
+        }
+        return {
+            url: `${parsed.protocol}//${parsed.host}`,
+            host: parsed.host.toLowerCase(),
+        };
+    } catch {
+        return { url: null, host: null };
+    }
+}
+
 function isLoopbackAddress(remoteAddress) {
     if (typeof remoteAddress !== 'string' || remoteAddress.length === 0) return false;
     return (
@@ -86,20 +145,31 @@ function hasProxyHeaders(headers) {
         headers.forwarded ||
         headers['x-real-ip'] ||
         headers['x-forwarded-host'] ||
-        headers['x-forwarded-proto']
+        headers['x-forwarded-proto'] ||
+        headers['cf-connecting-ip'] ||
+        headers['cf-ray']
     );
 }
 
-function isTrustedLocalRequest(req, disableHttpShutdown = false) {
-    if (disableHttpShutdown) return false;
-    const remoteAddress = req.socket && req.socket.remoteAddress;
+function isTrustedLocalHeaders(remoteAddress, headers) {
     if (!isLoopbackAddress(remoteAddress)) return false;
-    if (hasProxyHeaders(req.headers)) return false;
-    const hostHeader = req.headers && req.headers.host;
+    if (hasProxyHeaders(headers)) return false;
+    const hostHeader = headers && headers.host;
     if (typeof hostHeader !== 'string' || !LOOPBACK_HOST_RE.test(hostHeader)) {
         return false;
     }
     return true;
+}
+
+function isTrustedLocalRequest(req, disableHostControls = false) {
+    if (disableHostControls) return false;
+    const remoteAddress = req.socket && req.socket.remoteAddress;
+    return isTrustedLocalHeaders(remoteAddress, req.headers);
+}
+
+function normalizeHostComparison(hostHeader) {
+    if (typeof hostHeader !== 'string') return '';
+    return hostHeader.trim().toLowerCase().replace(/:443$/, '');
 }
 
 function isSameOriginHeader(origin, hostHeader) {
@@ -108,10 +178,37 @@ function isSameOriginHeader(origin, hostHeader) {
     try {
         const parsed = new URL(origin);
         return (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-            parsed.host.toLowerCase() === hostHeader.toLowerCase();
+            normalizeHostComparison(parsed.host) === normalizeHostComparison(hostHeader);
     } catch {
         return false;
     }
+}
+
+function getLocalInterfaceHosts() {
+    const allowed = new Set(['127.0.0.1', 'localhost', '[::1]']);
+    const nets = os.networkInterfaces();
+    for (const entries of Object.values(nets)) {
+        if (!Array.isArray(entries)) continue;
+        for (const info of entries) {
+            if (!info || !info.address) continue;
+            if (info.family === 'IPv4') {
+                allowed.add(info.address.toLowerCase());
+            } else if (info.family === 'IPv6' && !info.address.startsWith('fe80:')) {
+                allowed.add(`[${info.address.toLowerCase()}]`);
+            }
+        }
+    }
+    return allowed;
+}
+
+function extractHostWithoutPort(hostHeader) {
+    const lowered = String(hostHeader || '').trim().toLowerCase();
+    if (lowered.startsWith('[')) {
+        const end = lowered.indexOf(']');
+        return end !== -1 ? lowered.slice(0, end + 1) : lowered;
+    }
+    const colon = lowered.lastIndexOf(':');
+    return colon !== -1 ? lowered.slice(0, colon) : lowered;
 }
 
 function getLanIPv4() {
@@ -173,7 +270,7 @@ function validateEncryptedPayload(rawPayload) {
         return { ok: false, error: 'AES-GCM IV must be exactly 12 bytes.' };
     }
 
-    const canonical = JSON.stringify({ v: 1, ciphertext, iv });
+    const canonical = JSON.stringify({ v: 2, ciphertext, iv });
     if (Buffer.byteLength(canonical, 'utf8') > MAX_PAYLOAD_BYTES) {
         return { ok: false, error: 'Message payload exceeds maximum size limit.' };
     }
@@ -253,11 +350,43 @@ function createAppServer(options = {}) {
     const store = options.store || createMessageStore();
     const rateLimiter = createRateLimiter();
 
+    // Public HTTPS URL & dynamically whitelisted tunnel host
+    const staticPublic = parsePublicUrlOption(options.publicUrl ?? process.env.PUBLIC_URL);
+    let activePublicUrl = staticPublic.url;
+    let allowedPublicHost = staticPublic.host;
+    let activeTunnelProvider = staticPublic.url ? 'custom' : null;
+    let boundPort = port;
+
+    const tunnelManager = options.tunnelManager || createTunnelManager({
+        quiet,
+        onUnexpectedClose: (provider) => {
+            log(`[tunnel] Tunnel (${provider}) closed unexpectedly.`);
+            activePublicUrl = staticPublic.url;
+            allowedPublicHost = staticPublic.host;
+            activeTunnelProvider = staticPublic.url ? 'custom' : null;
+            broadcastRoomStatus();
+        },
+    });
+
+    function isAllowedHostHeader(hostHeader) {
+        if (typeof hostHeader !== 'string' || hostHeader.trim().length === 0) return false;
+        if (/[\s/\\@]/.test(hostHeader)) return false;
+        if (LOOPBACK_HOST_RE.test(hostHeader)) return true;
+        if (allowedPublicHost && normalizeHostComparison(hostHeader) === normalizeHostComparison(allowedPublicHost)) {
+            return true;
+        }
+        if (!boundToLoopback) {
+            const bareHost = extractHostWithoutPort(hostHeader);
+            return getLocalInterfaceHosts().has(bareHost);
+        }
+        return false;
+    }
+
     const app = express();
     app.disable('x-powered-by');
     app.use(express.json({ limit: '16kb' }));
 
-    // Security headers & DNS rebinding / cross-origin API protection
+    // Security headers + DNS rebinding / cross-origin protection
     app.use((req, res, next) => {
         res.setHeader(
             'Content-Security-Policy',
@@ -268,13 +397,14 @@ function createAppServer(options = {}) {
         res.setHeader('Referrer-Policy', 'no-referrer');
         res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
 
-        if (req.path.startsWith('/api/')) {
+        const hostHeader = req.headers.host;
+        if (!isAllowedHostHeader(hostHeader)) {
+            res.status(403).json({ ok: false, error: 'Forbidden host header.' });
+            return;
+        }
+
+        if (req.path.toLowerCase().startsWith('/api/')) {
             res.setHeader('Cache-Control', 'no-store');
-            const hostHeader = req.headers.host;
-            if (boundToLoopback && (!hostHeader || !LOOPBACK_HOST_RE.test(hostHeader))) {
-                res.status(403).json({ ok: false, error: 'Forbidden host header.' });
-                return;
-            }
             if (req.headers.origin && !isSameOriginHeader(req.headers.origin, hostHeader)) {
                 res.status(403).json({ ok: false, error: 'Cross-origin API request rejected.' });
                 return;
@@ -289,7 +419,7 @@ function createAppServer(options = {}) {
         serveClient: true,
         allowRequest: (req, callback) => {
             const hostHeader = req.headers && req.headers.host;
-            if (boundToLoopback && (!hostHeader || !LOOPBACK_HOST_RE.test(hostHeader))) {
+            if (!isAllowedHostHeader(hostHeader)) {
                 callback('Forbidden host header', false);
                 return;
             }
@@ -302,15 +432,24 @@ function createAppServer(options = {}) {
         },
     });
 
-    // Room ephemeral security state
+    // Ephemeral room state (ECDH P-256 live session)
     let roomSalt = generateRoomSalt();
-    let roomAuthDigest = null;
+    let roomActive = false;
     let pendingDeleteAll = null; // { requesterId, requesterNick, createdAt }
-    const inviteTokens = new Map();
+    const inviteTokens = new Map(); // token -> { expiresAt, used, createdBy }
 
-    // Host shutdown token (direct localhost-only, never exposed behind proxies)
-    const shutdownToken = crypto.randomBytes(24).toString('base64url');
-    const shutdownTokenDigest = hashVerifier(shutdownToken);
+    // Host-only management credentials:
+    // - hostToken: direct localhost / USB forward only
+    // - hostPin (6-digit) & hostAccessKey (256-bit): lets the server owner open
+    //   the app from another phone's browser with zero installation over HTTPS
+    const hostToken = crypto.randomBytes(24).toString('base64url');
+    const hostTokenDigest = hashToken(hostToken);
+    let hostPin = generateHostPin();
+    let hostPinDigest = hashToken(hostPin);
+    let failedPinAttempts = 0;
+    const hostAccessKey = crypto.randomBytes(32).toString('base64url');
+    const hostAccessKeyDigest = hashToken(hostAccessKey);
+    const remoteHostSessions = new Map(); // socketId -> Buffer(sha256(sessionToken))
 
     // Auto-shutdown connection lifecycle tracking
     let activeSocketCount = 0;
@@ -318,6 +457,62 @@ function createAppServer(options = {}) {
     let autoShutdownTimer = null;
     let isShuttingDown = false;
     let shutdownPromise = null;
+
+    function hasMatchingRemoteHostSession(providedToken) {
+        if (typeof providedToken !== 'string' || providedToken.length < 24 || remoteHostSessions.size === 0) {
+            return false;
+        }
+        const candidate = hashToken(providedToken);
+        for (const digest of remoteHostSessions.values()) {
+            if (constantTimeDigestEquals(candidate, digest)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function verifyHostApiRequest(req, res, optionsArg = {}) {
+        const requireShutdownEnabled = Boolean(optionsArg.requireShutdownEnabled);
+        const allowRemoteHostSession = Boolean(optionsArg.allowRemoteHostSession);
+
+        if (requireShutdownEnabled && disableHttpShutdown) {
+            res.status(403).json({ ok: false, error: 'HTTP shutdown is disabled.' });
+            return false;
+        }
+
+        const fetchSite = req.get('sec-fetch-site');
+        if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+            res.status(403).json({ ok: false, error: 'Cross-site host request rejected.' });
+            return false;
+        }
+
+        let provided = req.get('x-host-token') || req.get('x-shutdown-token') || '';
+        if (!provided && req.body && typeof req.body === 'object' && typeof req.body.token === 'string') {
+            provided = req.body.token;
+        }
+        if (typeof provided !== 'string' || provided.length === 0) {
+            res.status(403).json({ ok: false, error: 'Invalid host token.' });
+            return false;
+        }
+
+        if (isTrustedLocalRequest(req, false) && constantTimeDigestEquals(hashToken(provided), hostTokenDigest)) {
+            return true;
+        }
+
+        if (allowRemoteHostSession && hasMatchingRemoteHostSession(provided)) {
+            return true;
+        }
+
+        res.status(403).json({ ok: false, error: 'Host controls require valid host authorization.' });
+        return false;
+    }
+
+    function isLocalSocket(socket) {
+        const headers = (socket.handshake && socket.handshake.headers) || {};
+        const addr = (socket.conn && socket.conn.remoteAddress) ||
+            (socket.handshake && socket.handshake.address) || '';
+        return isTrustedLocalHeaders(addr, headers);
+    }
 
     function getRoomSockets() {
         const room = io.sockets.adapter.rooms.get(CHAT_ROOM);
@@ -370,18 +565,21 @@ function createAppServer(options = {}) {
 
     function broadcastRoomStatus() {
         io.emit('room_info_changed', {
-            hasRoom: roomAuthDigest !== null,
+            hasRoom: roomActive,
             userCount: getRoomSockets().length,
             maxUsers: MAX_ROOM_USERS,
             roomSalt,
+            publicUrl: activePublicUrl,
+            tunnelProvider: activeTunnelProvider,
         });
     }
 
     function resetRoomState(reason) {
         store.deleteAllMessages();
-        roomAuthDigest = null;
+        roomActive = false;
         roomSalt = generateRoomSalt();
         inviteTokens.clear();
+        remoteHostSessions.clear();
         pendingDeleteAll = null;
         if (reason) {
             log(`[room] Reset complete (${reason}). Ephemeral data wiped.`);
@@ -406,13 +604,33 @@ function createAppServer(options = {}) {
         autoShutdownTimer = setTimeout(() => {
             autoShutdownTimer = null;
             if (activeSocketCount === 0 && !isShuttingDown) {
-                log('[lifecycle] All windows closed. Shutting down cleanly...');
+                log('[lifecycle] All windows closed. Shutting down server and tunnel cleanly...');
                 shutdown('all-clients-closed');
             }
         }, shutdownGraceMs);
         if (typeof autoShutdownTimer.unref === 'function') {
             autoShutdownTimer.unref();
         }
+    }
+
+    async function startTunnel() {
+        if (activePublicUrl && activeTunnelProvider === 'custom') {
+            return { url: activePublicUrl, host: allowedPublicHost, provider: 'custom' };
+        }
+        const info = await tunnelManager.start(boundPort);
+        activePublicUrl = info.url;
+        allowedPublicHost = info.host;
+        activeTunnelProvider = info.provider;
+        broadcastRoomStatus();
+        return info;
+    }
+
+    async function stopTunnel() {
+        await tunnelManager.stop();
+        activePublicUrl = staticPublic.url;
+        allowedPublicHost = staticPublic.host;
+        activeTunnelProvider = staticPublic.url ? 'custom' : null;
+        broadcastRoomStatus();
     }
 
     const maintenanceTimer = setInterval(() => {
@@ -432,49 +650,55 @@ function createAppServer(options = {}) {
             ok: true,
             clients: activeSocketCount,
             roomUsers: getRoomSockets().length,
+            publicUrl: activePublicUrl,
         });
     });
 
     app.get('/api/room-info', (req, res) => {
         const participants = getRoomParticipants();
-        const isLocal = isTrustedLocalRequest(req, disableHttpShutdown);
+        const isLocal = isTrustedLocalRequest(req, false);
+        const canShutdown = isLocal && !disableHttpShutdown;
+        const requiresHostAuth = !isLocal && allowedPublicHost !== null;
 
         res.json({
-            hasRoom: roomAuthDigest !== null,
+            hasRoom: roomActive,
             userCount: participants.length,
             maxUsers: MAX_ROOM_USERS,
             roomSalt,
-            canShutdown: isLocal,
-            shutdownToken: isLocal ? shutdownToken : null,
+            mode: 'ecdh',
+            publicUrl: activePublicUrl,
+            tunnelProvider: activeTunnelProvider,
+            isHost: isLocal,
+            requiresHostAuth,
+            canShutdown,
+            canManageTunnel: isLocal && activeTunnelProvider !== 'custom',
+            hostToken: isLocal ? hostToken : null,
+            shutdownToken: canShutdown ? hostToken : null,
         });
     });
 
+    app.post('/api/tunnel/start', async (req, res) => {
+        if (!verifyHostApiRequest(req, res, { requireShutdownEnabled: false, allowRemoteHostSession: false })) return;
+        try {
+            const info = await startTunnel();
+            res.json({ ok: true, publicUrl: info.url, provider: info.provider });
+        } catch (err) {
+            res.status(502).json({ ok: false, error: err.message || 'Failed to start HTTPS tunnel.' });
+        }
+    });
+
+    app.post('/api/tunnel/stop', async (req, res) => {
+        if (!verifyHostApiRequest(req, res, { requireShutdownEnabled: false, allowRemoteHostSession: false })) return;
+        try {
+            await stopTunnel();
+            res.json({ ok: true, publicUrl: activePublicUrl, provider: activeTunnelProvider });
+        } catch (err) {
+            res.status(500).json({ ok: false, error: err.message || 'Failed to stop HTTPS tunnel.' });
+        }
+    });
+
     app.post('/api/shutdown', (req, res) => {
-        if (!isTrustedLocalRequest(req, disableHttpShutdown)) {
-            res.status(403).json({ ok: false, error: 'Shutdown is only permitted directly from localhost.' });
-            return;
-        }
-
-        const fetchSite = req.get('sec-fetch-site');
-        if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
-            res.status(403).json({ ok: false, error: 'Cross-site shutdown request rejected.' });
-            return;
-        }
-
-        let providedToken = req.get('x-shutdown-token') || '';
-        if (!providedToken && req.body && typeof req.body === 'object' && typeof req.body.token === 'string') {
-            providedToken = req.body.token;
-        }
-
-        if (
-            typeof providedToken !== 'string' ||
-            providedToken.length === 0 ||
-            !constantTimeDigestEquals(hashVerifier(providedToken), shutdownTokenDigest)
-        ) {
-            res.status(403).json({ ok: false, error: 'Invalid shutdown token.' });
-            return;
-        }
-
+        if (!verifyHostApiRequest(req, res, { requireShutdownEnabled: true, allowRemoteHostSession: true })) return;
         res.json({ ok: true, message: 'Server shutting down cleanly.' });
         setImmediate(() => {
             shutdown('api-shutdown');
@@ -487,7 +711,12 @@ function createAppServer(options = {}) {
     function handleLeaveRoom(socket, voluntary) {
         if (!socket.data || !socket.data.joined) return;
         const nick = socket.data.nickname || 'Anonymous';
+        const wasCreator = Boolean(socket.data.isCreator);
         socket.data.joined = false;
+        socket.data.isCreator = false;
+        socket.data.isAuthenticatedHost = false;
+        socket.data.publicKey = null;
+        remoteHostSessions.delete(socket.id);
         if (voluntary && socket.rooms.has(CHAT_ROOM)) {
             socket.leave(CHAT_ROOM);
         }
@@ -495,6 +724,25 @@ function createAppServer(options = {}) {
         if (pendingDeleteAll) {
             pendingDeleteAll = null;
             socket.to(CHAT_ROOM).emit('delete_all_cancelled');
+        }
+
+        // Invalidate all unused invites & wipe ephemeral ciphertexts on every leave
+        inviteTokens.clear();
+        store.deleteAllMessages();
+
+        const remainingSockets = getRoomSockets();
+
+        // If the room creator/host leaves while a public tunnel is active, close the room
+        // so a remote guest can never take over the host's public tunnel room.
+        if (wasCreator && allowedPublicHost !== null && remainingSockets.length > 0) {
+            for (const rem of remainingSockets) {
+                rem.data.joined = false;
+                rem.data.publicKey = null;
+                rem.leave(CHAT_ROOM);
+                rem.emit('room_closed_by_host', { nickname: nick });
+            }
+            resetRoomState('host-left-public-room');
+            return;
         }
 
         const remainingParticipants = getRoomParticipants();
@@ -506,9 +754,16 @@ function createAppServer(options = {}) {
 
         log(`[room] ${nick} (${socket.id}) ${voluntary ? 'left' : 'disconnected'}. Remaining: ${remainingParticipants.length}`);
 
-        if (remainingParticipants.length === 0) {
+        if (remainingSockets.length === 0) {
             resetRoomState(voluntary ? 'room-empty-after-quit' : 'room-empty-after-disconnect');
         } else {
+            // Force fresh ECDH keypair rotation before any new peer can join
+            for (const rem of remainingSockets) {
+                rem.data.publicKey = null;
+                rem.data.isCreator = true;
+            }
+            roomSalt = generateRoomSalt();
+            socket.to(CHAT_ROOM).emit('room_salt_rotated', { roomSalt });
             broadcastRoomStatus();
         }
     }
@@ -516,7 +771,16 @@ function createAppServer(options = {}) {
     function getClientRateKey(socket, action) {
         const rule = RATE_LIMITS[action];
         if (rule && rule.scope === 'ip') {
-            return (socket.handshake && socket.handshake.address) || socket.id;
+            if (isLocalSocket(socket)) {
+                const localAddr = (socket.handshake && socket.handshake.address) || '127.0.0.1';
+                return `local:${localAddr}`;
+            }
+            const headers = (socket.handshake && socket.handshake.headers) || {};
+            const cfIp = typeof headers['cf-connecting-ip'] === 'string' ? headers['cf-connecting-ip'].trim() : '';
+            if (cfIp) return `remote:${cfIp}`;
+            const xff = typeof headers['x-forwarded-for'] === 'string' ? headers['x-forwarded-for'].split(',')[0].trim() : '';
+            if (xff) return `remote:${xff}`;
+            return `tunnel:${socket.id}`;
         }
         return socket.id;
     }
@@ -527,10 +791,10 @@ function createAppServer(options = {}) {
         cancelAutoShutdownTimer();
         log(`[socket] Connected: ${socket.id} (active: ${activeSocketCount})`);
 
-        socket.on('join_room', (data, callback) => {
+        socket.on('create_room', (data, callback) => {
             if (typeof callback !== 'function') return;
             if (!rateLimiter.consume(getClientRateKey(socket, 'auth'), 'auth')) {
-                callback({ success: false, error: 'Too many join attempts. Please wait a minute.', code: 'RATE_LIMITED' });
+                callback({ success: false, error: 'Too many attempts. Please wait a minute.', code: 'RATE_LIMITED' });
                 return;
             }
 
@@ -540,15 +804,68 @@ function createAppServer(options = {}) {
             }
 
             if (!data || typeof data !== 'object') {
-                callback({ success: false, error: 'Invalid join request.', code: 'INVALID_REQUEST' });
+                callback({ success: false, error: 'Invalid room creation request.', code: 'INVALID_REQUEST' });
                 return;
             }
 
-            const { authVerifier, nickname, roomSalt: clientSalt } = data;
+            const { nickname, publicKey, roomSalt: clientSalt, hostPin: providedPin, hostKey: providedHostKey } = data;
+            let remoteHostAuthenticated = false;
+
+            // When exposed over a public HTTPS tunnel, remote browser hosts must present
+            // either the Termux 6-digit Host PIN or the 256-bit ?host= access key.
+            if (allowedPublicHost !== null && !isLocalSocket(socket)) {
+                const normalizedPin = normalizeHostPin(providedPin);
+                const hasKey = typeof providedHostKey === 'string' && providedHostKey.length >= 24;
+                const hasPin = normalizedPin.length > 0;
+
+                if (!hasKey && !hasPin) {
+                    callback({
+                        success: false,
+                        error: 'Oda kurmak için sunucudaki 6 haneli Sahip Kodunu (PIN) veya ?host= bağlantısını kullanın.',
+                        code: 'HOST_AUTH_REQUIRED',
+                    });
+                    return;
+                }
+
+                if (!rateLimiter.consume(getClientRateKey(socket, 'hostAuth'), 'hostAuth')) {
+                    callback({
+                        success: false,
+                        error: 'Çok fazla hatalı sahip kodu denemesi. 5 dakika sonra tekrar deneyin.',
+                        code: 'RATE_LIMITED',
+                    });
+                    return;
+                }
+
+                const keyMatches = hasKey && constantTimeDigestEquals(hashToken(providedHostKey), hostAccessKeyDigest);
+                const pinMatches = hasPin && /^\d{6}$/.test(normalizedPin) &&
+                    constantTimeDigestEquals(hashToken(normalizedPin), hostPinDigest);
+
+                if (!keyMatches && !pinMatches) {
+                    if (hasPin) {
+                        failedPinAttempts++;
+                        if (failedPinAttempts >= MAX_GLOBAL_PIN_FAILURES) {
+                            hostPin = generateHostPin();
+                            hostPinDigest = hashToken(hostPin);
+                            failedPinAttempts = 0;
+                            log(`[security] Çok sayıda hatalı PIN denemesi — yeni Sahip Kodu (PIN): ${formatHostPin(hostPin)}`);
+                        }
+                    }
+                    callback({
+                        success: false,
+                        error: 'Sahip kodu geçersiz. Sunucu ekranındaki güncel kodu kontrol edin.',
+                        code: 'INVALID_HOST_AUTH',
+                    });
+                    return;
+                }
+
+                failedPinAttempts = 0;
+                remoteHostAuthenticated = true;
+            }
+
             if (clientSalt !== undefined && clientSalt !== roomSalt) {
                 callback({
                     success: false,
-                    error: 'Room session refreshed. Retrying with current salt.',
+                    error: 'Room session refreshed. Retrying...',
                     code: 'STALE_SALT',
                     roomSalt,
                 });
@@ -561,56 +878,66 @@ function createAppServer(options = {}) {
                 return;
             }
 
-            if (typeof authVerifier !== 'string' || !AUTH_VERIFIER_RE.test(authVerifier)) {
-                callback({ success: false, error: 'Invalid authentication credentials.', code: 'INVALID_AUTH' });
+            if (!validateEcdhPublicKey(publicKey)) {
+                callback({ success: false, error: 'Invalid ECDH P-256 public key.', code: 'INVALID_PUBLIC_KEY' });
                 return;
             }
 
-            if (getRoomSockets().length >= MAX_ROOM_USERS) {
-                callback({ success: false, error: 'Room is full (maximum 2 users).', code: 'ROOM_FULL' });
+            if (roomActive || getRoomSockets().length > 0) {
+                callback({
+                    success: false,
+                    error: 'An active room already exists. Join using a single-use invite link.',
+                    code: 'INVITE_REQUIRED',
+                });
                 return;
             }
 
-            // Authenticate BEFORE nickname collision check (prevents unauthenticated nickname enumeration)
-            const incomingDigest = hashVerifier(authVerifier);
-            let isCreator = false;
-            if (roomAuthDigest === null) {
-                roomAuthDigest = incomingDigest;
-                isCreator = true;
-                log(`[room] New room initialized by ${userNick} (${socket.id}).`);
-            } else {
-                if (!constantTimeDigestEquals(incomingDigest, roomAuthDigest)) {
-                    log(`[room] Rejected invalid password from ${socket.id}.`);
-                    callback({ success: false, error: 'Incorrect room password.', code: 'INVALID_PASSWORD' });
-                    return;
-                }
-                if (isNicknameTakenInRoom(userNick)) {
-                    callback({ success: false, error: 'This nickname is already in use in this room.', code: 'NICKNAME_TAKEN' });
-                    return;
-                }
-            }
-
+            roomActive = true;
             socket.data.nickname = userNick;
+            socket.data.publicKey = publicKey;
+            socket.data.isCreator = true;
+            socket.data.isAuthenticatedHost = isLocalSocket(socket) || remoteHostAuthenticated;
             socket.data.joined = true;
             socket.join(CHAT_ROOM);
 
+            let hostSessionToken = null;
+            if (remoteHostAuthenticated) {
+                hostSessionToken = crypto.randomBytes(24).toString('base64url');
+                remoteHostSessions.set(socket.id, hashToken(hostSessionToken));
+            }
+
             const participants = getRoomParticipants();
-            socket.to(CHAT_ROOM).emit('user_joined', {
-                id: socket.id,
-                nickname: userNick,
-                participants,
-            });
             broadcastRoomStatus();
+            log(`[room] ECDH room created by ${userNick} (${socket.id}${remoteHostAuthenticated ? ', remote host' : ''}).`);
 
             callback({
                 success: true,
-                isCreator,
+                isCreator: true,
                 socketId: socket.id,
                 nickname: userNick,
                 roomSalt,
                 participants,
-                messages: store.getAllMessages(),
+                publicUrl: activePublicUrl,
+                hostSessionToken,
+                canShutdown: (isLocalSocket(socket) || remoteHostAuthenticated) && !disableHttpShutdown,
             });
+        });
+
+        socket.on('update_public_key', (data, callback) => {
+            if (!socket.rooms.has(CHAT_ROOM)) {
+                if (typeof callback === 'function') callback({ success: false, error: 'Not in room.' });
+                return;
+            }
+            if (getRoomSockets().length !== 1) {
+                if (typeof callback === 'function') callback({ success: false, error: 'Key rotation is only permitted while waiting alone.' });
+                return;
+            }
+            if (!data || typeof data !== 'object' || !validateEcdhPublicKey(data.publicKey)) {
+                if (typeof callback === 'function') callback({ success: false, error: 'Invalid ECDH public key.' });
+                return;
+            }
+            socket.data.publicKey = data.publicKey;
+            if (typeof callback === 'function') callback({ success: true });
         });
 
         socket.on('create_invite', (callback) => {
@@ -619,11 +946,23 @@ function createAppServer(options = {}) {
                 callback({ success: false, error: 'Join the room first.', code: 'NOT_IN_ROOM' });
                 return;
             }
+            if (!socket.data.isCreator || (allowedPublicHost !== null && !isLocalSocket(socket) && !socket.data.isAuthenticatedHost)) {
+                callback({ success: false, error: 'Only the room host can create invite links.', code: 'HOST_ONLY_INVITE' });
+                return;
+            }
+            if (getRoomSockets().length >= MAX_ROOM_USERS) {
+                callback({ success: false, error: 'Room is already full (2/2).', code: 'ROOM_FULL' });
+                return;
+            }
+            if (!validateEcdhPublicKey(socket.data.publicKey)) {
+                callback({ success: false, error: 'Rotating encryption key, please retry in a moment.', code: 'HOST_KEY_NOT_READY' });
+                return;
+            }
             if (!rateLimiter.consume(getClientRateKey(socket, 'invite'), 'invite')) {
                 callback({ success: false, error: 'Too many invite requests. Wait a moment.', code: 'RATE_LIMITED' });
                 return;
             }
-            if (roomAuthDigest === null) {
+            if (!roomActive) {
                 callback({ success: false, error: 'Room is not initialized.', code: 'ROOM_NOT_READY' });
                 return;
             }
@@ -640,10 +979,11 @@ function createAppServer(options = {}) {
                 success: true,
                 token,
                 expiresInMs: INVITE_TTL_MS,
+                publicUrl: activePublicUrl,
             });
         });
 
-        socket.on('join_room_with_invite', (data, callback) => {
+        socket.on('join_with_invite', (data, callback) => {
             if (typeof callback !== 'function') return;
             if (!rateLimiter.consume(getClientRateKey(socket, 'auth'), 'auth')) {
                 callback({ success: false, error: 'Too many join attempts. Please wait a minute.', code: 'RATE_LIMITED' });
@@ -660,13 +1000,13 @@ function createAppServer(options = {}) {
                 return;
             }
 
-            const { token, nickname, authVerifier, roomSalt: clientSalt } = data;
+            const { token, nickname, publicKey, roomSalt: clientSalt } = data;
             cleanupExpiredInvites();
 
             if (clientSalt !== undefined && clientSalt !== roomSalt) {
                 callback({
                     success: false,
-                    error: 'Room session refreshed. Retrying with current salt.',
+                    error: 'Room session refreshed. Retrying...',
                     code: 'STALE_SALT',
                     roomSalt,
                 });
@@ -701,25 +1041,20 @@ function createAppServer(options = {}) {
                 return;
             }
 
-            if (typeof authVerifier !== 'string' || !AUTH_VERIFIER_RE.test(authVerifier)) {
-                callback({ success: false, error: 'Missing or invalid encryption credentials from invite link.', code: 'INVALID_AUTH' });
+            if (!validateEcdhPublicKey(publicKey)) {
+                callback({ success: false, error: 'Invalid ECDH P-256 public key.', code: 'INVALID_PUBLIC_KEY' });
                 return;
             }
 
-            if (getRoomSockets().length >= MAX_ROOM_USERS) {
-                callback({ success: false, error: 'Room is full (maximum 2 users).', code: 'ROOM_FULL' });
-                return;
-            }
-
-            if (roomAuthDigest === null) {
+            const existingSockets = getRoomSockets();
+            if (!roomActive || existingSockets.length === 0) {
                 inviteTokens.delete(token);
                 callback({ success: false, error: 'The room is no longer active.', code: 'INVITE_INVALID' });
                 return;
             }
 
-            const incomingDigest = hashVerifier(authVerifier);
-            if (!constantTimeDigestEquals(incomingDigest, roomAuthDigest)) {
-                callback({ success: false, error: 'Invite credentials do not match the active room.', code: 'INVALID_PASSWORD' });
+            if (existingSockets.length >= MAX_ROOM_USERS) {
+                callback({ success: false, error: 'Room is full (maximum 2 users).', code: 'ROOM_FULL' });
                 return;
             }
 
@@ -728,8 +1063,16 @@ function createAppServer(options = {}) {
                 return;
             }
 
+            const hostSocket = existingSockets[0];
+            if (!hostSocket || !validateEcdhPublicKey(hostSocket.data && hostSocket.data.publicKey)) {
+                callback({ success: false, error: 'Host encryption key is not ready yet.', code: 'HOST_KEY_NOT_READY' });
+                return;
+            }
+
+            // Consume single-use token only after every check succeeds
             invite.used = true;
             socket.data.nickname = userNick;
+            socket.data.publicKey = publicKey;
             socket.data.joined = true;
             socket.join(CHAT_ROOM);
 
@@ -737,11 +1080,13 @@ function createAppServer(options = {}) {
             socket.to(CHAT_ROOM).emit('user_joined', {
                 id: socket.id,
                 nickname: userNick,
+                publicKey,
+                roomSalt,
                 participants,
             });
             broadcastRoomStatus();
 
-            log(`[room] ${userNick} (${socket.id}) joined via invite (${participants.length}/${MAX_ROOM_USERS}).`);
+            log(`[room] ${userNick} (${socket.id}) joined via passwordless ECDH invite (${participants.length}/${MAX_ROOM_USERS}).`);
 
             callback({
                 success: true,
@@ -750,13 +1095,24 @@ function createAppServer(options = {}) {
                 nickname: userNick,
                 roomSalt,
                 participants,
-                messages: store.getAllMessages(),
+                peer: {
+                    id: hostSocket.id,
+                    nickname: hostSocket.data.nickname,
+                    publicKey: hostSocket.data.publicKey,
+                },
             });
         });
 
         socket.on('send_message', (rawPayload, callback) => {
             if (!socket.rooms.has(CHAT_ROOM)) {
                 if (typeof callback === 'function') callback({ success: false, error: 'You have not joined a room.' });
+                return;
+            }
+
+            if (getRoomSockets().length < 2) {
+                if (typeof callback === 'function') {
+                    callback({ success: false, error: 'Wait for your peer to join before sending live ECDH messages.' });
+                }
                 return;
             }
 
@@ -913,8 +1269,15 @@ function createAppServer(options = {}) {
             const onListening = () => {
                 server.off('error', onError);
                 const address = server.address();
-                const boundPort = typeof address === 'object' && address ? address.port : port;
-                resolve({ host, port: boundPort, shutdownToken });
+                boundPort = typeof address === 'object' && address ? address.port : port;
+                resolve({
+                    host,
+                    port: boundPort,
+                    hostToken,
+                    shutdownToken: hostToken,
+                    hostPin: formatHostPin(hostPin),
+                    hostAccessKey,
+                });
             };
             server.once('error', onError);
             server.once('listening', onListening);
@@ -948,32 +1311,34 @@ function createAppServer(options = {}) {
                     server.closeAllConnections();
                 }
                 finalize(true);
-            }, 2000);
+            }, 2500);
             if (typeof forceTimer.unref === 'function') {
                 forceTimer.unref();
             }
 
-            // Brief delay allows server_shutting_down event to flush before socket teardown
-            const flushTimer = setTimeout(() => {
-                io.disconnectSockets(true);
-                if (typeof server.closeIdleConnections === 'function') {
-                    server.closeIdleConnections();
-                }
-
-                io.close(() => {
-                    if (server.listening) {
-                        if (typeof server.closeAllConnections === 'function') {
-                            server.closeAllConnections();
-                        }
-                        server.close(() => finalize(false));
-                    } else {
-                        finalize(false);
+            // Always stop any managed HTTPS tunnel child process on shutdown
+            tunnelManager.stop().catch(() => {}).finally(() => {
+                const flushTimer = setTimeout(() => {
+                    io.disconnectSockets(true);
+                    if (typeof server.closeIdleConnections === 'function') {
+                        server.closeIdleConnections();
                     }
-                });
-            }, 30);
-            if (typeof flushTimer.unref === 'function') {
-                flushTimer.unref();
-            }
+
+                    io.close(() => {
+                        if (server.listening) {
+                            if (typeof server.closeAllConnections === 'function') {
+                                server.closeAllConnections();
+                            }
+                            server.close(() => finalize(false));
+                        } else {
+                            finalize(false);
+                        }
+                    });
+                }, 30);
+                if (typeof flushTimer.unref === 'function') {
+                    flushTimer.unref();
+                }
+            });
         });
 
         return shutdownPromise;
@@ -986,14 +1351,22 @@ function createAppServer(options = {}) {
         store,
         start,
         shutdown,
+        startTunnel,
+        stopTunnel,
         getState() {
             return {
-                hasRoom: roomAuthDigest !== null,
+                hasRoom: roomActive,
                 roomSalt,
                 activeSocketCount,
                 roomUsers: getRoomSockets().length,
                 pendingDeleteAll: Boolean(pendingDeleteAll),
-                shutdownToken,
+                publicUrl: activePublicUrl,
+                allowedPublicHost,
+                tunnelProvider: activeTunnelProvider,
+                hostToken,
+                shutdownToken: hostToken,
+                hostPin: formatHostPin(hostPin),
+                hostAccessKey,
             };
         },
     };
@@ -1008,6 +1381,7 @@ if (require.main === module) {
         : args.has('--no-auto-shutdown')
             ? false
             : process.env.AUTO_SHUTDOWN === '1';
+    const startTunnelOnBoot = args.has('--tunnel') || process.env.AUTO_TUNNEL === '1';
 
     const instance = createAppServer({
         host,
@@ -1018,16 +1392,27 @@ if (require.main === module) {
         },
     });
 
-    instance.start().then(({ port }) => {
+    instance.start().then(async ({ port }) => {
         console.log(`SecureChat Local running at http://${formatHttpHost(host)}:${port}`);
+        if (startTunnelOnBoot && !instance.getState().publicUrl) {
+            try {
+                const tunnelInfo = await instance.startTunnel();
+                const st = instance.getState();
+                console.log(`Public HTTPS tunnel (${tunnelInfo.provider}): ${tunnelInfo.url}`);
+                console.log(`Host PIN: ${st.hostPin}`);
+                console.log(`Host URL: ${tunnelInfo.url}/?host=${st.hostAccessKey}`);
+            } catch (err) {
+                console.error(`Failed to start tunnel: ${err.message}`);
+            }
+        }
         if (host === '0.0.0.0') {
             const lanIp = getLanIPv4();
             if (lanIp) {
-                console.log(`LAN address: http://${lanIp}:${port} (HTTPS proxy recommended for Web Crypto on LAN)`);
+                console.log(`LAN address: http://${lanIp}:${port}`);
             }
         }
         if (autoShutdown) {
-            console.log('Auto-shutdown enabled: server will exit cleanly after the last window closes.');
+            console.log('Auto-shutdown enabled: server and tunnel will exit cleanly after the last window closes.');
         }
     }).catch((err) => {
         console.error('Failed to start SecureChat Local:', err.message);
@@ -1046,6 +1431,7 @@ if (require.main === module) {
 module.exports = {
     createAppServer,
     validateEncryptedPayload,
+    validateEcdhPublicKey,
     sanitizeNickname,
     isLoopbackAddress,
     isTrustedLocalRequest,

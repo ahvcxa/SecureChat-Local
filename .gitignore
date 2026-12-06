@@ -1,4 +1,5 @@
 node_modules/
+.bin/
 chat.db
 chat.db-shm
 chat.db-wal
